@@ -1,0 +1,57 @@
+"""Controls Intelligence Hub — PwC Backend API."""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api import uccf, arr
+from app.api import converter, generate, orchestrate
+from app.services.database import close_redis
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Controls Intelligence Hub backend starting up")
+    yield
+    await close_redis()
+    logger.info("Controls Intelligence Hub backend shut down")
+
+
+app = FastAPI(
+    title="Controls Intelligence Hub",
+    description="PwC Controls Intelligence Hub — UCCF Semantic Mapping Engine + AutoAlign Policy Factory",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+# ── CORS ─────────────────────────────────────────────────────────────────────
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3100",
+        "http://localhost:3000",
+        "http://127.0.0.1:3100",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ── Routers ───────────────────────────────────────────────────────────────────
+app.include_router(uccf.router,       prefix="/api/uccf",  tags=["UCCF"])
+app.include_router(arr.router,        prefix="/api/arr",   tags=["ARR"])
+app.include_router(converter.router,  prefix="/api",       tags=["AutoAlign Converter"])
+app.include_router(generate.router,   prefix="/api",       tags=["AutoAlign Generate"])
+app.include_router(orchestrate.router, prefix="/api",      tags=["Ministry Orchestrator"])
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "service": "Controls Intelligence Hub v2.0"}

@@ -1,0 +1,532 @@
+"""
+Policy Factory Pipeline — orchestrates all agents in order:
+
+  Planner (o3)
+    -> per section:
+        Retriever (dense, top-30 per query)
+        -> Cross-encoder Reranker (top-20)
+        -> Enricher
+        -> Drafter (section-by-section)
+        -> Deterministic Validator (per section)
+        -> [re-draft loop if gates fail]
+    -> Reviewer (full document, LLM)
+    -> Editor
+    -> Renderer
+
+Benefits of section-by-section approach:
+  - Smaller context per LLM call -> tighter citation discipline
+  - Citation spillover eliminated (IR control can't bleed into AC section)
+  - Failed sections re-drafted in isolation without touching passing sections
+  - Reranker applied per-section query so scores are calibrated to section topic
+"""
+import json
+import os
+from datetime import datetime, timezone
+
+from .config import OUTPUT_DIR, MAX_DRAFT_RETRIES, RETRIEVAL_TOP_K_PER_QUERY, RERANK_TOP_K
+from .models import (
+    EntityProfile, DocumentSpec, SectionBlueprint,
+    DraftOutput, DraftSection, ValidationReport, RetrievalPacket, ControlChunk, ControlBundle,
+    PolicyDraftOutput, StandardDraftOutput,
+)
+from .control_store import ControlStore
+from .reranker import rerank, rerank_with_scores
+from .validation import validate
+from .review_policy    import review_policy
+from .review_standard  import review_standard
+from .agents.planner   import PlannerAgent
+from .agents.enricher import EnrichmentAgent
+from .agents.drafter  import DraftingAgent
+from .agents.reviewer import ReviewerAgent
+from .agents.editor   import EditorialAgent
+from .renderer import render, render_policy, render_standard
+
+
+class PolicyFactory:
+    def __init__(self):
+        print("[Pipeline] Initialising control store...")
+        self._store    = ControlStore()
+        self._planner  = PlannerAgent()
+        self._enricher = EnrichmentAgent()
+        self._drafter  = DraftingAgent()
+        self._reviewer = ReviewerAgent()
+        self._editor   = EditorialAgent()
+
+    # ── Public entry point ────────────────────────────────────────────────────
+
+    def run(
+        self,
+        profile: EntityProfile,
+        spec: DocumentSpec,
+        output_dir: str = OUTPUT_DIR,
+    ) -> dict:
+        os.makedirs(output_dir, exist_ok=True)
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        import re as _re
+        safe_topic = _re.sub(r'[^\w\-]', '_', spec.topic)[:60]
+        prefix = os.path.join(
+            output_dir,
+            f"{spec.doc_type}_{safe_topic}_{run_id}"
+        )
+
+        print(f"\n{'='*60}")
+        print(f"[Pipeline] {spec.doc_type.upper()} | {spec.topic} | {profile.org_name}")
+        print(f"{'='*60}\n")
+
+        # ── Route: Golden Policy Baseline for POL-* documents ─────────────────
+        doc_id = getattr(spec, "doc_id", None) or f"POL-{spec.topic[:3].upper()}"
+        if spec.doc_type == "policy" and doc_id.startswith("POL-"):
+            return self._run_golden_policy(profile, spec, doc_id, output_dir, prefix)
+
+        # ── Route: Golden Standard Baseline for STD-* documents ───────────────
+        if spec.doc_type == "standard" and doc_id.startswith("STD-"):
+            return self._run_golden_standard(profile, spec, doc_id, output_dir, prefix)
+
+        # ── Stage 1: Plan ─────────────────────────────────────────────────────
+        plan = self._planner.plan(profile, spec)
+        _save_json(f"{prefix}_1_plan.json", plan.model_dump())
+        print(f"[Pipeline] Plan: {len(plan.sections)} sections.\n")
+
+        # ── Stage 2: Section-by-section retrieve → rerank → enrich → draft ───
+        all_sections: list[DraftSection] = []
+        all_bundles_map: dict[str, ControlBundle] = {}   # chunk_id -> bundle (dedup)
+
+        for sec_idx, blueprint in enumerate(plan.sections, start=1):
+            print(f"\n[Pipeline] --- Section {sec_idx}/{len(plan.sections)}: {blueprint.title} ---")
+
+            # 2a. Dense retrieval (all queries for this section, deduped)
+            section_chunks = self._retrieve_for_section(blueprint, plan.required_control_ids if sec_idx == 1 else [])
+
+            # 2b. Cross-encoder reranking (with scores)
+            rerank_query   = f"{blueprint.title}: {blueprint.purpose}"
+            scored_chunks  = rerank_with_scores(rerank_query, section_chunks, top_k=RERANK_TOP_K)
+            chunk_scores   = {c.chunk_id: s for s, c in scored_chunks}
+            reranked       = [c for _, c in scored_chunks]
+
+            # 2c. Enrich reranked chunks
+            section_packet  = RetrievalPacket(query_topic=blueprint.title, chunks=reranked)
+            section_bundles = self._enricher.enrich(section_packet)
+
+            # Propagate cross-encoder scores to bundles
+            for b in section_bundles:
+                b.rerank_score = chunk_scores.get(b.chunk_id)
+                all_bundles_map[b.chunk_id] = b
+
+            # 2d. Draft section with per-section retry loop
+            section = self._draft_section_loop(
+                profile, spec, blueprint, section_bundles, sec_idx, prefix
+            )
+            all_sections.append(section)
+
+            _save_json(f"{prefix}_2_section{sec_idx}.json", section.model_dump())
+
+        # ── Stage 3: Assemble full DraftOutput ───────────────────────────────
+        all_bundles = list(all_bundles_map.values())
+        draft = DraftOutput(
+            doc_id       = f"DOC-{spec.doc_type[:3].upper()}-{run_id[-6:]}",
+            doc_type     = spec.doc_type,
+            topic        = spec.topic,
+            org_name     = profile.org_name,
+            version      = spec.version,
+            sections     = all_sections,
+        )
+        _save_json(f"{prefix}_3_assembled_draft.json", draft.model_dump())
+
+        # Full document validation
+        full_packet          = _bundles_to_packet(spec.topic, all_bundles)
+        validation_report    = validate(draft, full_packet)
+        _save_json(f"{prefix}_3_validation.json", validation_report.model_dump())
+
+        # ── Stage 4: LLM Reviewer (full document) ────────────────────────────
+        review_passed, fail_msgs = self._reviewer.review(draft, all_bundles, validation_report)
+        _save_json(f"{prefix}_4_review.json", {"passed": review_passed, "fail_messages": fail_msgs})
+
+        if not review_passed:
+            print(f"[Pipeline] Reviewer flagged {len(fail_msgs)} issue(s) — proceeding to editorial pass.")
+
+        # ── Stage 5: Editorial polish ─────────────────────────────────────────
+        draft = self._editor.edit(draft)
+        _save_json(f"{prefix}_5_final_draft.json", draft.model_dump())
+
+        # ── Stage 6: Render ───────────────────────────────────────────────────
+        main_path, annex_path = render(draft, all_bundles, output_dir)
+
+        result = {
+            "run_id":                   run_id,
+            "doc_id":                   draft.doc_id,
+            "doc_type":                 draft.doc_type,
+            "topic":                    draft.topic,
+            "org_name":                 draft.org_name,
+            "version":                  draft.version,
+            "sections":                 len(draft.sections),
+            "total_requirements":       len(draft.all_requirements),
+            "normative_requirements":   sum(1 for r in draft.all_requirements if r.is_normative),
+            "citation_coverage_pct":    validation_report.citation_coverage_pct,
+            "control_coverage_pct":     validation_report.control_coverage_pct,
+            "validation_passed":        validation_report.passed,
+            "reviewer_passed":          review_passed,
+            "main_docx":                main_path,
+            "traceability_docx":        annex_path,
+            "artifacts_prefix":         prefix,
+        }
+        _save_json(f"{prefix}_0_result.json", result)
+
+        print(f"\n{'='*60}")
+        print(f"[Pipeline] COMPLETE")
+        print(f"  Sections:     {result['sections']}")
+        print(f"  Requirements: {result['total_requirements']} ({result['normative_requirements']} normative)")
+        print(f"  Citation cov: {result['citation_coverage_pct']:.0%}")
+        print(f"  Validation:   {'PASS' if result['validation_passed'] else 'FAIL'}")
+        print(f"  Main DOCX:    {main_path}")
+        print(f"  Traceability: {annex_path}")
+        print(f"{'='*60}\n")
+        return result
+
+    # ── Internal helpers ──────────────────────────────────────────────────────
+
+    def _retrieve_for_section(
+        self,
+        blueprint: SectionBlueprint,
+        required_control_ids: list[str] | None = None,
+    ) -> list[ControlChunk]:
+        """Dense retrieval for all queries in a section blueprint, deduplicated."""
+        seen: set[str] = set()
+        chunks: list[ControlChunk] = []
+
+        for query in blueprint.retrieval_queries:
+            packet = self._store.retrieve(query=query, top_k=RETRIEVAL_TOP_K_PER_QUERY)
+            for c in packet.chunks:
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    chunks.append(c)
+
+        # Pin any required controls for this section's domains
+        if required_control_ids:
+            for c in self._store.retrieve_by_ids(required_control_ids):
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    chunks.append(c)
+
+        print(f"[Pipeline] Retrieved {len(chunks)} unique chunks for '{blueprint.title}'.")
+        return chunks
+
+    def _draft_section_loop(
+        self,
+        profile: EntityProfile,
+        spec: DocumentSpec,
+        blueprint: SectionBlueprint,
+        bundles: list[ControlBundle],
+        section_num: int,
+        prefix: str,
+    ) -> DraftSection:
+        """Draft a single section with retry on validation failure."""
+        reviewer_findings: list[str] | None = None
+
+        for attempt in range(MAX_DRAFT_RETRIES + 1):
+            if attempt > 0:
+                print(f"[Pipeline] Re-drafting section {section_num}, attempt {attempt + 1}...")
+
+            section = self._drafter.draft_section(
+                profile=profile,
+                spec=spec,
+                blueprint=blueprint,
+                bundles=bundles,
+                section_num=section_num,
+                reviewer_findings=reviewer_findings,
+            )
+
+            # Validate this section in isolation
+            temp_draft  = DraftOutput(
+                doc_id=f"TEMP-S{section_num}", doc_type=spec.doc_type,
+                topic=spec.topic, org_name=profile.org_name,
+                version=spec.version, sections=[section],
+            )
+            section_packet = _bundles_to_packet(blueprint.title, bundles)
+            report         = validate(temp_draft, section_packet)
+
+            _save_json(
+                f"{prefix}_2_section{section_num}_attempt{attempt+1}_validation.json",
+                report.model_dump()
+            )
+
+            if report.passed:
+                if attempt > 0:
+                    print(f"[Pipeline] Section {section_num} passed on attempt {attempt + 1}.")
+                return section
+
+            # Collect FAIL messages for re-draft prompt
+            reviewer_findings = [
+                f"{f.severity}|{f.check}: {f.message}"
+                for f in report.findings if f.severity == "FAIL"
+            ]
+
+            if attempt == MAX_DRAFT_RETRIES:
+                fails = len([f for f in report.findings if f.severity == "FAIL"])
+                print(f"[Pipeline] WARNING: Section {section_num} still has {fails} FAIL(s) "
+                      f"after {MAX_DRAFT_RETRIES + 1} attempts. Proceeding.")
+
+        return section
+
+    # ── Golden Policy Baseline flow ───────────────────────────────────────────
+
+    def _run_golden_policy(
+        self,
+        profile: EntityProfile,
+        spec: DocumentSpec,
+        doc_id: str,
+        output_dir: str,
+        prefix: str,
+    ) -> dict:
+        """Full pipeline for POL-* documents following the Golden Policy Baseline."""
+        print(f"[Pipeline] Golden Policy Baseline mode for {doc_id}\n")
+
+        # 1. Targeted retrieval — NCA primary (25/query) + NIST supplementary (10/query)
+        policy_queries = [
+            f"cybersecurity governance policy program {spec.topic}",
+            "information security policy objectives confidentiality integrity availability",
+            "cybersecurity policy suite roles responsibilities compliance",
+            "cybersecurity risk management regulatory compliance requirements",
+            "cybersecurity awareness training incident management vulnerability",
+        ]
+        seen: set[str] = set()
+        all_chunks: list[ControlChunk] = []
+        for q in policy_queries:
+            for c in self._store.retrieve_nca(q, top_k=25).chunks:   # NCA first — authoritative
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    all_chunks.append(c)
+            for c in self._store.retrieve_nist(q, top_k=10).chunks:  # NIST supplementary
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    all_chunks.append(c)
+
+        print(f"[Pipeline] Policy retrieval: {len(all_chunks)} unique chunks "
+              f"({sum(1 for c in all_chunks if c.framework.startswith('NCA_'))} NCA + "
+              f"{sum(1 for c in all_chunks if c.framework == 'NIST_80053')} NIST).")
+
+        # 2. Cross-encoder rerank against the policy topic
+        rerank_query  = f"Cybersecurity governance policy: {spec.topic}"
+        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=40)
+        chunk_scores  = {c.chunk_id: s for s, c in scored_chunks}
+        reranked      = [c for _, c in scored_chunks]
+
+        # 3. Enrich
+        packet  = RetrievalPacket(query_topic=spec.topic, chunks=reranked)
+        bundles = self._enricher.enrich(packet)
+        for b in bundles:
+            b.rerank_score = chunk_scores.get(b.chunk_id)
+        _save_json(f"{prefix}_1_bundles.json", [b.model_dump() for b in bundles])
+
+        # 4. Draft → QA → re-draft loop
+        qa_findings: list[str] | None = None
+        draft: PolicyDraftOutput | None = None
+        qa_report = None
+
+        for attempt in range(MAX_DRAFT_RETRIES + 1):
+            print(f"\n[Pipeline] Policy draft attempt {attempt + 1}/{MAX_DRAFT_RETRIES + 1}")
+            draft = self._drafter.draft_policy(
+                profile=profile,
+                spec=spec,
+                bundles=bundles,
+                doc_id=doc_id,
+                qa_findings=qa_findings,
+            )
+            _save_json(f"{prefix}_2_draft_attempt{attempt+1}.json", draft.model_dump())
+
+            qa_report = review_policy(draft, bundles)
+            _save_json(f"{prefix}_2_qa_attempt{attempt+1}.json", qa_report.model_dump())
+
+            if qa_report.passed:
+                print(f"[Pipeline] Policy QA PASS on attempt {attempt + 1}.")
+                break
+
+            qa_findings = [
+                f"{f.severity}|{f.check}: {f.message}"
+                for f in qa_report.findings if f.severity == "FAIL"
+            ]
+            if attempt == MAX_DRAFT_RETRIES:
+                fails = sum(1 for f in qa_report.findings if f.severity == "FAIL")
+                print(f"[Pipeline] WARNING: Policy QA still has {fails} FAIL(s) after "
+                      f"{MAX_DRAFT_RETRIES + 1} attempts. Proceeding.")
+
+        # 5. Render
+        main_path, annex_path = render_policy(draft, bundles, output_dir)
+
+        result = {
+            "run_id":            prefix.split("_")[-1] if "_" in prefix else "unknown",
+            "doc_id":            draft.doc_id,
+            "document_type":     "policy",
+            "title":             draft.title_en,
+            "version":           draft.version,
+            "policy_elements":   len(draft.policy_elements),
+            "subprograms":       len(draft.policy_subprograms),
+            "qa_passed":         qa_report.passed if qa_report else False,
+            "shall_count":       qa_report.shall_count if qa_report else 0,
+            "traced_count":      qa_report.traced_count if qa_report else 0,
+            "main_docx":         main_path,
+            "traceability_docx": annex_path,
+            "artifacts_prefix":  prefix,
+        }
+        _save_json(f"{prefix}_0_result.json", result)
+
+        print(f"\n{'='*60}")
+        print(f"[Pipeline] GOLDEN POLICY COMPLETE")
+        print(f"  Doc ID:       {draft.doc_id}")
+        print(f"  Title:        {draft.title_en}")
+        print(f"  Elements:     {len(draft.policy_elements)}")
+        print(f"  Subprograms:  {len(draft.policy_subprograms)}/34")
+        print(f"  Policy QA:    {'PASS' if qa_report.passed else 'FAIL'}")
+        print(f"  Main DOCX:    {main_path}")
+        print(f"  Traceability: {annex_path}")
+        print(f"{'='*60}\n")
+        return result
+
+
+    # ── Golden Standard Baseline flow ─────────────────────────────────────────
+
+    def _run_golden_standard(
+        self,
+        profile: EntityProfile,
+        spec: DocumentSpec,
+        doc_id: str,
+        output_dir: str,
+        prefix: str,
+    ) -> dict:
+        """Full pipeline for STD-* documents following the Golden Standard Baseline."""
+        print(f"[Pipeline] Golden Standard Baseline mode for {doc_id}\n")
+
+        # 1. Targeted retrieval — NCA primary (25/query) + NIST supplementary (10/query)
+        standard_queries = [
+            f"{spec.topic} cybersecurity standard requirements controls",
+            f"{spec.topic} security risks confidentiality integrity availability",
+            f"{spec.topic} NCA ECC controls regulatory compliance",
+            f"{spec.topic} implementation requirements shall mandatory",
+            f"cybersecurity standard roles responsibilities compliance disciplinary",
+        ]
+        seen: set[str] = set()
+        all_chunks: list[ControlChunk] = []
+        for q in standard_queries:
+            for c in self._store.retrieve_nca(q, top_k=25).chunks:   # NCA first — authoritative
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    all_chunks.append(c)
+            for c in self._store.retrieve_nist(q, top_k=10).chunks:  # NIST supplementary
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    all_chunks.append(c)
+
+        print(f"[Pipeline] Standard retrieval: {len(all_chunks)} unique chunks "
+              f"({sum(1 for c in all_chunks if c.framework.startswith('NCA_'))} NCA + "
+              f"{sum(1 for c in all_chunks if c.framework == 'NIST_80053')} NIST).")
+
+        # 2. Cross-encoder rerank
+        rerank_query  = f"Cybersecurity standard: {spec.topic}"
+        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=40)
+        chunk_scores  = {c.chunk_id: s for s, c in scored_chunks}
+        reranked      = [c for _, c in scored_chunks]
+
+        # 3. Enrich
+        packet  = RetrievalPacket(query_topic=spec.topic, chunks=reranked)
+        bundles = self._enricher.enrich(packet)
+        for b in bundles:
+            b.rerank_score = chunk_scores.get(b.chunk_id)
+        _save_json(f"{prefix}_1_bundles.json", [b.model_dump() for b in bundles])
+
+        # 4. Draft → QA → re-draft loop
+        qa_findings: list[str] | None = None
+        draft: StandardDraftOutput | None = None
+        qa_report = None
+
+        for attempt in range(MAX_DRAFT_RETRIES + 1):
+            print(f"\n[Pipeline] Standard draft attempt {attempt + 1}/{MAX_DRAFT_RETRIES + 1}")
+            draft = self._drafter.draft_standard(
+                profile=profile,
+                spec=spec,
+                bundles=bundles,
+                doc_id=doc_id,
+                qa_findings=qa_findings,
+            )
+            _save_json(f"{prefix}_2_draft_attempt{attempt+1}.json", draft.model_dump())
+
+            qa_report = review_standard(draft, bundles)
+            _save_json(f"{prefix}_2_qa_attempt{attempt+1}.json", qa_report.model_dump())
+
+            if qa_report.passed:
+                print(f"[Pipeline] Standard QA PASS on attempt {attempt + 1}.")
+                break
+
+            qa_findings = [
+                f"{f.severity}|{f.check}: {f.message}"
+                for f in qa_report.findings if f.severity == "FAIL"
+            ]
+            if attempt == MAX_DRAFT_RETRIES:
+                fails = sum(1 for f in qa_report.findings if f.severity == "FAIL")
+                print(f"[Pipeline] WARNING: Standard QA still has {fails} FAIL(s) after "
+                      f"{MAX_DRAFT_RETRIES + 1} attempts. Proceeding.")
+
+        # 5. Render
+        main_path, annex_path = render_standard(draft, bundles, output_dir)
+
+        total_reqs = sum(len(d.requirements) for d in draft.domains)
+        shall_n    = sum(
+            1 for d in draft.domains for r in d.requirements
+            if "shall" in r.statement_en.lower()
+        )
+
+        result = {
+            "run_id":           prefix.split("_")[-1] if "_" in prefix else "unknown",
+            "doc_id":           draft.doc_id,
+            "document_type":    "standard",
+            "title":            draft.title_en,
+            "version":          draft.version,
+            "definitions":      len(draft.definitions),
+            "domains":          len(draft.domains),
+            "total_reqs":       total_reqs,
+            "shall_count":      qa_report.shall_count if qa_report else 0,
+            "traced_count":     qa_report.traced_count if qa_report else 0,
+            "qa_passed":        qa_report.passed if qa_report else False,
+            "main_docx":        main_path,
+            "traceability_docx": annex_path,
+            "artifacts_prefix": prefix,
+        }
+        _save_json(f"{prefix}_0_result.json", result)
+
+        print(f"\n{'='*60}")
+        print(f"[Pipeline] GOLDEN STANDARD COMPLETE")
+        print(f"  Doc ID:       {draft.doc_id}")
+        print(f"  Title:        {draft.title_en}")
+        print(f"  Definitions:  {len(draft.definitions)}")
+        print(f"  Domains:      {len(draft.domains)}")
+        print(f"  Requirements: {total_reqs} ({shall_n} shall)")
+        print(f"  Standard QA:  {'PASS' if qa_report.passed else 'FAIL'}")
+        print(f"  SHALL traced: {qa_report.traced_count}/{qa_report.shall_count}")
+        print(f"  Main DOCX:    {main_path}")
+        print(f"  Traceability: {annex_path}")
+        print(f"{'='*60}\n")
+        return result
+
+
+# ── Module-level helpers ──────────────────────────────────────────────────────
+
+def _save_json(path: str, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+    print(f"[Pipeline] Artifact -> {os.path.basename(path)}")
+
+
+def _bundles_to_packet(topic: str, bundles: list[ControlBundle]) -> RetrievalPacket:
+    """Reconstruct a RetrievalPacket from bundles for validation."""
+    chunks = [
+        ControlChunk(
+            chunk_id   = b.chunk_id,
+            framework  = b.framework,
+            control_id = b.control_id,
+            title      = b.title,
+            statement  = b.statement,
+            domain     = b.domain,
+            uae_ia_id  = b.uae_ia_id,
+            nca_id     = b.nca_id,
+        )
+        for b in bundles
+    ]
+    return RetrievalPacket(query_topic=topic, chunks=chunks)

@@ -1,0 +1,335 @@
+"""
+Core data models for every artifact produced by the Policy Factory pipeline.
+Every normative requirement MUST carry at least one citation chunk_id —
+this is enforced at the Pydantic layer and re-checked deterministically in validation.
+"""
+from __future__ import annotations
+from pydantic import BaseModel, Field, model_validator
+from typing import Literal, Optional
+from datetime import datetime, timezone
+
+
+class EntityProfile(BaseModel):
+    org_name: str
+    sector: str                        # e.g. "Financial Services"
+    hosting_model: str                 # "cloud" | "on-premise" | "hybrid"
+    soc_model: str                     # "internal" | "managed" | "none"
+    data_classification: list[str]     # ["confidential", "restricted", "public"]
+    ot_presence: bool = False
+    critical_systems: list[str] = []
+    jurisdiction: str = "UAE"
+
+
+class DocumentSpec(BaseModel):
+    doc_type: Literal["policy", "standard", "procedure"]
+    topic: str                         # e.g. "Access Control", "Incident Response"
+    scope: str
+    target_audience: str
+    required_sections: list[str] = []
+    exclusions: list[str] = []
+    version: str = "1.0"
+
+
+# ── Control Store ─────────────────────────────────────────────────────────────
+
+class ControlChunk(BaseModel):
+    chunk_id: str                      # stable UUID
+    framework: str                     # "NIST_80053" | "UAE_IA" | "NCA_ECC" | "NCA_CSCC" ...
+    control_id: str                    # e.g. "AC-02", "T5.2.2", "1-1-1"
+    title: str
+    statement: str                     # exact source text
+    domain: str
+    subdomain: str = ""
+    uae_ia_id: Optional[str] = None    # mapped UAE IA ID (on NIST controls)
+    nca_id: Optional[str] = None       # mapped NCA control label (on NIST chunks) or own label (NCA chunks)
+    content_hash: str = ""
+    source_uri: str = ""
+    framework_version: str = "SP800-53r5"
+
+
+class RetrievalPacket(BaseModel):
+    query_topic: str
+    retrieved_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    chunks: list[ControlChunk]
+
+    @property
+    def chunk_id_set(self) -> set[str]:
+        return {c.chunk_id for c in self.chunks}
+
+
+# ── Control Bundles (Enrichment output) ───────────────────────────────────────
+
+class ControlBundle(BaseModel):
+    chunk_id: str
+    control_id: str
+    title: str
+    statement: str
+    domain: str
+    framework: str = "NIST_80053"      # actual framework of this chunk
+    uae_ia_id: Optional[str] = None
+    nca_id: Optional[str] = None       # NCA control label for this bundle
+    implementation_notes: list[str]    # agent-generated, max 3 bullets
+    evidence_examples: list[str]       # what artifacts satisfy this control
+    rerank_score: Optional[float] = None   # cross-encoder score (higher = more relevant)
+
+
+# ── Draft artifacts — schema-locked for Structured Outputs ────────────────────
+
+class Requirement(BaseModel):
+    req_id: str                        # stable, e.g. "REQ-001"
+    text: str                          # normative statement
+    is_normative: bool                 # True if contains SHALL/MUST/REQUIRED/WILL
+    citations: list[str]               # chunk_ids from RetrievalPacket
+    mapped_control_ids: list[str]      # control_ids derived from cited chunks
+
+    @model_validator(mode="after")
+    def normative_must_have_citation(self) -> "Requirement":
+        if self.is_normative and not self.citations:
+            raise ValueError(
+                f"Requirement {self.req_id} is normative (SHALL/MUST) but has no citations."
+            )
+        return self
+
+
+class DraftSection(BaseModel):
+    section_id: str
+    title: str
+    purpose: str                       # one sentence explaining this section
+    requirements: list[Requirement]
+
+
+class DraftOutput(BaseModel):
+    doc_id: str
+    doc_type: str
+    topic: str
+    org_name: str
+    version: str
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    sections: list[DraftSection]
+
+    @property
+    def all_requirements(self) -> list[Requirement]:
+        return [r for s in self.sections for r in s.requirements]
+
+
+# ── Validation ────────────────────────────────────────────────────────────────
+
+class ValidationFinding(BaseModel):
+    finding_id: str
+    severity: Literal["FAIL", "WARN"]
+    check: str                         # "CITATION_COMPLETENESS" | "CONTROL_COVERAGE" | "HALLUCINATION"
+    message: str
+    affected_req_id: Optional[str] = None
+
+
+class ValidationReport(BaseModel):
+    passed: bool
+    citation_coverage_pct: float       # 1.0 = 100% — hard gate
+    control_coverage_pct: float
+    uncovered_chunk_ids: list[str]
+    findings: list[ValidationFinding]
+
+
+# ── Planner output ────────────────────────────────────────────────────────────
+
+class SectionBlueprint(BaseModel):
+    section_id: str
+    title: str
+    purpose: str
+    control_domains: list[str]         # UAE IA domains / NIST families to retrieve
+    retrieval_queries: list[str]       # queries for the retriever
+
+
+class DocumentPlan(BaseModel):
+    doc_type: str
+    topic: str
+    org_name: str
+    executive_summary: str
+    sections: list[SectionBlueprint]
+    required_control_ids: list[str]    # specific controls that MUST be covered
+
+
+# ── Golden Policy Baseline models (POL-* documents) ───────────────────────────
+
+GOLDEN_TOC = [
+    "Objectives",
+    "Scope and Applicability",
+    "Policy Elements",
+    "Roles and Responsibilities",
+    "Policy Compliance",
+    "Exceptions",
+]
+
+SUBPROGRAM_CATALOG = [
+    ("2-1",  "Cybersecurity Strategy"),
+    ("2-2",  "Cybersecurity Roles and Responsibilities"),
+    ("2-3",  "Cybersecurity Risk Management"),
+    ("2-4",  "Cybersecurity in IT Projects"),
+    ("2-5",  "Regulatory Compliance"),
+    ("2-6",  "Cybersecurity Audit"),
+    ("2-7",  "Cybersecurity in Human Resources"),
+    ("2-8",  "Cybersecurity Awareness and Training"),
+    ("2-9",  "Asset Management"),
+    ("2-10", "Acceptable Use"),
+    ("2-11", "Identity and Access Management"),
+    ("2-12", "System and Application Protection"),
+    ("2-13", "Email Security"),
+    ("2-14", "Network Security"),
+    ("2-15", "Mobile Device Security"),
+    ("2-16", "Data Protection and Privacy"),
+    ("2-17", "Cryptography"),
+    ("2-18", "Backup and Recovery"),
+    ("2-19", "Vulnerability Management"),
+    ("2-20", "Penetration Testing"),
+    ("2-21", "Logs and Monitoring"),
+    ("2-22", "Cybersecurity Incident Management"),
+    ("2-23", "Physical and Environmental Security"),
+    ("2-24", "Application Security"),
+    ("2-25", "Business Continuity and Resilience"),
+    ("2-26", "Third-Party and Supplier Security"),
+    ("2-27", "Cloud Security"),
+    ("2-28", "Social Media Security"),
+    ("2-29", "Patch Management"),
+    ("2-30", "Secure Configuration and Hardening"),
+    ("2-31", "Malware Protection"),
+    ("2-32", "Remote Access Security"),
+    ("2-33", "Server Security"),
+    ("2-34", "Database Security"),
+]
+
+
+class TraceEntry(BaseModel):
+    framework: str       # "UAE_IA" | "NIST_80053"
+    control_id: str      # e.g. "T5.2.2" or "AC-02"
+    source_ref: str      # chunk_id from RetrievalPacket
+
+
+class PolicyElement(BaseModel):
+    element_no: str          # "1", "2", "3", ...
+    statement_en: str        # Normative SHALL statement
+    trace: list[TraceEntry]  # Non-empty for every shall statement
+
+
+class Subprogram(BaseModel):
+    sub_no: str              # "2-1" ... "2-34"
+    name_en: str
+    objective_en: str        # 1–2 sentence objective
+    references: list[str]    # optional doc IDs e.g. ["STD-26", "PRC-33"]
+
+
+class RolesResponsibilities(BaseModel):
+    authority_owner_delegates: list[str]
+    legal: list[str]
+    internal_audit: list[str]
+    HR: list[str]
+    cybersecurity: list[str]
+    other_departments: list[str]
+    all_staff: list[str]
+
+
+class PolicyDraftOutput(BaseModel):
+    doc_id: str                        # e.g. "POL-01"
+    document_type: str = "policy"
+    title_en: str
+    version: str
+    effective_date: str
+    owner: str
+    classification: str
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    objectives_en: str
+    scope_applicability_en: str
+    policy_elements: list[PolicyElement]
+    policy_subprograms: list[Subprogram]   # 2-1 .. 2-34
+    roles_responsibilities: RolesResponsibilities
+    compliance_clauses: list[str]          # exactly 3
+    exceptions_en: str
+    closing_note_en: str
+
+
+class PolicyQAFinding(BaseModel):
+    check: str
+    severity: Literal["FAIL", "WARN"]
+    message: str
+
+
+class PolicyQAReport(BaseModel):
+    passed: bool
+    findings: list[PolicyQAFinding]
+    shall_count: int
+    traced_count: int
+
+
+# ── Golden Standard Baseline models (STD-* documents) ─────────────────────────
+
+STANDARD_TOC = [
+    "Objectives",
+    "Scope and Applicability",
+    "Standards Requirements",
+    "Roles and Responsibilities",
+    "Update and Review",
+    "Compliance with the Standard",
+]
+
+EXCEPTIONS_CLAUSE = (
+    "Any exception to this standard must be approved in writing by the Cybersecurity "
+    "Department according to the approved exception and risk acceptance process."
+)
+
+
+class StandardDefinition(BaseModel):
+    term_en: str
+    description_en: str
+
+
+class StandardRequirement(BaseModel):
+    req_id: str             # e.g. "1.1", "1.2"
+    statement_en: str       # MUST contain "shall" for normative requirements
+    placeholders: list[str] = []
+    trace: list[TraceEntry] # non-empty for any "shall" requirement
+
+
+class StandardDomain(BaseModel):
+    domain_number: int
+    title_en: str
+    objective_en: str
+    potential_risks_en: str
+    requirements: list[StandardRequirement]
+
+
+class StandardRoleItem(BaseModel):
+    item_no: str     # "1-", "2-", "3-"
+    text_en: str
+
+
+class StandardDraftOutput(BaseModel):
+    doc_id: str                  # e.g. "STD-01"
+    document_type: str = "standard"
+    title_en: str
+    version: str
+    effective_date: str
+    owner: str
+    classification: str
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    definitions: list[StandardDefinition]           # min 5
+    objectives_en: str                              # CIA + regulatory/ECC
+    scope_en: str                                   # applicability + exceptions clause
+    domains: list[StandardDomain]                   # min 3
+    roles_responsibilities: list[StandardRoleItem]  # exactly 3 (1-, 2-, 3-)
+    review_update_en: str                           # 3 triggers
+    compliance_en: list[str]                        # exactly 3 clauses
+    closing_note_en: str
+
+
+class StandardQAFinding(BaseModel):
+    check: str
+    severity: Literal["FAIL", "WARN"]
+    message: str
+
+
+class StandardQAReport(BaseModel):
+    passed: bool
+    findings: list[StandardQAFinding]
+    shall_count: int
+    traced_count: int
