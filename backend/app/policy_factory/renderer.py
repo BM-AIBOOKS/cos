@@ -4,6 +4,7 @@ Produces two files in OUTPUT_DIR:
   <doc_id>.docx           — the governance document
   <doc_id>_traceability.docx — the traceability annex table
 """
+import io
 import os
 from datetime import datetime, timezone
 from docx import Document
@@ -15,6 +16,7 @@ from docx.oxml import OxmlElement
 from .models import (
     DraftOutput, ControlBundle, PolicyDraftOutput, GOLDEN_TOC,
     StandardDraftOutput, STANDARD_TOC,
+    ProcedureDraftOutput, PROCEDURE_TOC,
 )
 from .config import OUTPUT_DIR
 
@@ -624,4 +626,864 @@ def render_standard(
 
     total_reqs = sum(len(d.requirements) for d in draft.domains)
     print(f"[Renderer] Standard render done: {len(draft.domains)} domains, {total_reqs} requirements.")
+    return main_path, annex_path
+
+
+# ── Golden Procedure renderer ─────────────────────────────────────────────────
+
+_MONO = "Courier New"
+
+
+def _add_code_block(doc: Document, code: str, caption: str = ""):
+    """Render a code block with gray shaded background."""
+    if caption:
+        cap_p = doc.add_paragraph()
+        cap_p.add_run(caption).bold = True
+
+    for line in code.split("\n"):
+        p = doc.add_paragraph()
+        # Gray background shading
+        pPr = p._p.get_or_add_pPr()
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:color"), "auto")
+        shd.set(qn("w:fill"), "F2F2F2")
+        pPr.append(shd)
+        # Left indent to visually offset from body text
+        ind = OxmlElement("w:ind")
+        ind.set(qn("w:left"), "360")
+        pPr.append(ind)
+
+        r = p.add_run(line if line else " ")
+        r.font.name  = _MONO
+        r.font.size  = Pt(9)
+        r.font.color.rgb = RGBColor(0x18, 0x20, 0x28)
+
+
+def _add_diagram_explanation(doc: Document, text: str):
+    """Add an italic, grey explanatory paragraph below a diagram."""
+    p = doc.add_paragraph()
+    r = p.add_run(text)
+    r.italic = True
+    r.font.size = Pt(9)
+    r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+
+
+def _mermaid_to_png(mermaid_code: str) -> bytes | None:
+    """Render Mermaid source to PNG using npx mermaid-cli (works on Windows/Mac/Linux)."""
+    import subprocess, tempfile
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "diagram.mmd")
+            out = os.path.join(tmp, "diagram.png")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(mermaid_code)
+
+            cmd = f'npx @mermaid-js/mermaid-cli -i "{src}" -o "{out}" -b white -w 1200'
+            result = subprocess.run(cmd, capture_output=True, timeout=90, shell=True)
+            if result.returncode == 0 and os.path.exists(out):
+                with open(out, "rb") as f:
+                    data = f.read()
+                if data[:4] == b"\x89PNG":
+                    return data
+                print(f"[Renderer] mmdc output is not a PNG (got {data[:8]!r})")
+            else:
+                print(f"[Renderer] mmdc exit {result.returncode}: {result.stderr.decode(errors='replace')[:200]}")
+    except Exception as exc:
+        print(f"[Renderer] mmdc render failed ({exc}); falling back to text block.")
+    return None
+
+
+def _add_mermaid_block(doc: Document, mermaid_code: str, figure_label: str):
+    """
+    Embed a Mermaid diagram as a PNG image in the DOCX.
+    Renders via mermaid.ink API; falls back to a text code block if offline.
+    """
+    # Figure caption
+    fig_p = doc.add_paragraph()
+    fig_p.add_run(figure_label).bold = True
+
+    png_bytes = _mermaid_to_png(mermaid_code)
+    if png_bytes:
+        try:
+            doc.add_picture(io.BytesIO(png_bytes), width=Inches(5.5))
+            # Centre the image paragraph
+            doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            return
+        except Exception as exc:
+            print(f"[Renderer] Failed to insert PNG ({exc}); falling back to text block.")
+
+    # Fallback: raw Mermaid code block with note
+    fig_p.add_run("  (paste into mermaid.live to render)").italic = True
+    for line in mermaid_code.strip().split("\n"):
+        p = doc.add_paragraph()
+        r = p.add_run(line if line else " ")
+        r.font.name  = _MONO
+        r.font.size  = Pt(9)
+        r.font.color.rgb = RGBColor(0x00, 0x5C, 0x99)
+
+
+def _render_swimlane_from_spec(spec) -> bytes | None:
+    """
+    Render a SwimlaneSpec as a PNG — professional Visio-style swimlane.
+
+    Key design decisions vs. the old renderer:
+    - 6.5" wide (full letter content width) gives ~1.1" per column for 5 cols.
+    - Column headers have white borders so they appear as distinct labelled cells.
+    - Multiple nodes in the same cell are stacked VERTICALLY (each gets full box width).
+    - Same-row edges: straight horizontal arrows using shape-boundary connector points.
+    - Cross-row edges: L-shaped elbow connectors (down/up + horizontal turn) — no diagonals.
+    - Backward same-row edges: gentle arc looping above the lane.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as mpatches
+        from matplotlib.patches import FancyBboxPatch, Ellipse
+        from collections import defaultdict
+        import textwrap as _tw
+        import io as _io
+
+        rows    = spec.rows
+        columns = spec.columns
+        nodes   = spec.nodes
+        edges   = spec.edges
+        n_rows  = len(rows)
+        n_cols  = len(columns)
+
+        if not n_rows or not n_cols or not nodes:
+            return None
+
+        # ── Lookup maps ───────────────────────────────────────────────────────
+        row_idx = {r.id: i for i, r in enumerate(rows)}
+        col_idx = {c.id: i for i, c in enumerate(columns)}
+
+        # ── Layout (all in inches) ────────────────────────────────────────────
+        INSERTION_W = 6.5          # also the Word insertion width
+        LABEL_W     = 1.05         # row-label column width
+        COL_W       = (INSERTION_W - LABEL_W) / n_cols
+
+        T_TITLE = 9.5
+        T_HDR   = 7.5
+        T_LABEL = 7.5
+        T_NODE  = 6.5
+
+        BOX_W          = COL_W * 0.82          # node box width (1 node per cell)
+        CHARS_PER_LINE = max(10, int(BOX_W / 0.054))  # ~0.054" per char at 6.5pt
+        LINE_H         = 0.145                 # height per text line
+        BOX_PAD        = 0.18                  # extra vertical padding (prevents text bleeding)
+
+        TITLE_H = 0.40
+        HDR_H   = 0.36
+
+        # ── Group nodes by cell early so dynamic ROW_H can be computed ────────
+        cell_nodes: dict = defaultdict(list)
+        for node in nodes:
+            _ri = row_idx.get(node.row_id, 0)
+            _ci = col_idx.get(node.col_id, 0)
+            cell_nodes[(_ri, _ci)].append(node)
+
+        # Each vertical slot must comfortably fit a 3-line node + gap above/below
+        _max_per_cell = max((len(v) for v in cell_nodes.values()), default=1)
+        _SLOT_H = 3 * LINE_H + BOX_PAD + 0.25   # ≈ 0.775" per slot
+        ROW_H   = max(1.90, (_max_per_cell + 1) * _SLOT_H)
+
+        fig_w = INSERTION_W
+        fig_h = TITLE_H + HDR_H + n_rows * ROW_H
+
+        fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+        ax.set_xlim(0, fig_w)
+        ax.set_ylim(0, fig_h)
+        ax.axis("off")
+        fig.patch.set_facecolor("white")
+
+        # ── Colours ───────────────────────────────────────────────────────────
+        C_BLUE      = "#1F497D"
+        C_BLUE_LITE = "#DCE6F1"
+        C_WHITE     = "#FFFFFF"
+        C_BORDER    = "#000000"
+        C_CELL_BG   = "#FFFFFF"
+        C_START_END = "#C5D9EE"
+        C_DECISION  = "#FFF2CC"
+        C_ARROW     = "#2C2C2C"
+
+        # ── Primitive helpers ─────────────────────────────────────────────────
+        def _rect(x, y, w, h, fc=C_CELL_BG, ec=C_BORDER, lw=0.8, z=1):
+            ax.add_patch(mpatches.Rectangle(
+                (x, y), w, h, fc=fc, ec=ec, lw=lw, zorder=z, clip_on=False))
+
+        def _t(x, y, s, sz=T_NODE, bold=False, italic=False,
+               color="#000000", ha="center", va="center", z=5):
+            ax.text(x, y, s, fontsize=sz,
+                    fontweight="bold" if bold else "normal",
+                    fontstyle="italic" if italic else "normal",
+                    color=color, ha=ha, va=va, zorder=z, clip_on=False)
+
+        def _wrap(label, max_chars):
+            # break_long_words=False prevents ugly mid-word splits like "Adminis"+"trator"
+            lines = _tw.wrap(label, width=max(6, max_chars), break_long_words=False)
+            return lines or [label]
+
+        def _multiline(cx, cy, label, sz, max_chars, color="#000000", bold=False, z=5):
+            """Draw wrapped text centred on (cx, cy)."""
+            lines = _wrap(label, max_chars)
+            n = len(lines)
+            top_y = cy + (n - 1) * LINE_H / 2
+            for i, line in enumerate(lines):
+                _t(cx, top_y - i * LINE_H, line, sz=sz, color=color, bold=bold, z=z)
+
+        def _short(s, n): return s[:n - 1] + "…" if len(s) > n else s
+
+        # ── Title bar ─────────────────────────────────────────────────────────
+        ty = fig_h - TITLE_H
+        _rect(0, ty, fig_w, TITLE_H, fc=C_BLUE, ec=C_BLUE, lw=0, z=1)
+        _t(fig_w / 2, ty + TITLE_H / 2, _short(spec.title, 72),
+           sz=T_TITLE, bold=True, color=C_WHITE, z=5)
+
+        # ── Column headers (white borders create visible cell separators) ──────
+        hy = ty - HDR_H
+        _rect(0, hy, LABEL_W, HDR_H, fc=C_BLUE, ec=C_WHITE, lw=1.2, z=2)
+        hdr_chars = max(8, int(COL_W * 0.88 / 0.058))
+        for ci, col in enumerate(columns):
+            cx_col = LABEL_W + ci * COL_W
+            _rect(cx_col, hy, COL_W, HDR_H, fc=C_BLUE, ec=C_WHITE, lw=1.2, z=2)
+            _multiline(cx_col + COL_W / 2, hy + HDR_H / 2, col.label,
+                       sz=T_HDR, max_chars=hdr_chars, color=C_WHITE, bold=True, z=4)
+
+        # ── Row lanes ─────────────────────────────────────────────────────────
+        lbl_chars = max(6, int(LABEL_W * 0.72 / 0.060))  # ~12 chars → word-boundary 2-line wrap
+        for ri, row in enumerate(rows):
+            ry = hy - (ri + 1) * ROW_H
+            _rect(0, ry, LABEL_W, ROW_H, fc=C_BLUE_LITE, ec=C_BORDER, lw=1.2, z=2)
+            _multiline(LABEL_W / 2, ry + ROW_H / 2, row.label,
+                       sz=T_LABEL, max_chars=lbl_chars, color=C_BLUE, bold=True, z=4)
+            for ci in range(n_cols):
+                _rect(LABEL_W + ci * COL_W, ry, COL_W, ROW_H,
+                      fc=C_CELL_BG, ec=C_BORDER, lw=0.6, z=1)
+
+        # Dashed column separators (subtle guide lines)
+        for ci in range(1, n_cols):
+            sx = LABEL_W + ci * COL_W
+            ax.plot([sx, sx], [0, hy], ls="--", color="#B8B8B8", lw=0.5, zorder=2)
+
+        # ── Draw nodes — vertical stacking within cell ────────────────────────
+        node_bbox: dict = {}  # node.id → (cx, cy, half_w, half_h)
+
+        for (ri, ci), cnodes in cell_nodes.items():
+            n_in_cell = len(cnodes)
+            cell_x  = LABEL_W + ci * COL_W
+            cell_y  = hy - (ri + 1) * ROW_H   # bottom of lane (matplotlib y)
+            cx_cell = cell_x + COL_W / 2       # horizontal centre of cell
+
+            # Evenly distribute nodes top→bottom within the lane
+            slot_h = ROW_H / (n_in_cell + 1)
+            # y positions from top of lane downward (in matplotlib: from high y to low y)
+            node_ys = [cell_y + ROW_H - slot_h * (k + 1) for k in range(n_in_cell)]
+
+            for k, node in enumerate(cnodes):
+                bx    = cx_cell
+                by    = node_ys[k]
+                lines = _wrap(node.label, CHARS_PER_LINE)
+                bh    = max(len(lines) * LINE_H + BOX_PAD, 0.28)
+                bw    = BOX_W
+                shape = node.shape
+
+                if shape in ("start", "end"):
+                    ew, eh = bw * 1.05, bh * 1.10
+                    ax.add_patch(Ellipse(
+                        (bx, by), ew, eh,
+                        fc=C_START_END, ec=C_BORDER, lw=0.9, zorder=4))
+                    _multiline(bx, by, node.label,
+                               sz=T_NODE, max_chars=CHARS_PER_LINE, z=6)
+                    node_bbox[node.id] = (bx, by, ew / 2, eh / 2)
+
+                elif shape == "decision":
+                    dw = bw * 0.65
+                    dh = max(bh * 1.05, 0.36)   # tall enough for text + padding
+                    ax.add_patch(plt.Polygon(
+                        [[bx, by + dh], [bx + dw, by],
+                         [bx, by - dh], [bx - dw, by]],
+                        closed=True, fc=C_DECISION, ec=C_BORDER, lw=0.9, zorder=4))
+                    # Wrap to ~70% of diamond half-width so text stays inside the shape
+                    d_chars = max(6, int(dw * 1.4 / 0.054))
+                    _multiline(bx, by, node.label,
+                               sz=T_NODE, max_chars=d_chars, z=6)
+                    node_bbox[node.id] = (bx, by, dw, dh)
+
+                else:  # process (rounded rectangle)
+                    ax.add_patch(FancyBboxPatch(
+                        (bx - bw / 2, by - bh / 2), bw, bh,
+                        boxstyle="round,pad=0.01",
+                        fc=C_CELL_BG, ec=C_BORDER, lw=0.8, zorder=4))
+                    _multiline(bx, by, node.label,
+                               sz=T_NODE, max_chars=CHARS_PER_LINE, z=6)
+                    node_bbox[node.id] = (bx, by, bw / 2, bh / 2)
+
+        # ── node id → row/col id lookups ─────────────────────────────────────
+        _node_row = {n.id: n.row_id for n in nodes}
+        _node_col = {n.id: n.col_id for n in nodes}
+
+        # ── Draw edges ────────────────────────────────────────────────────────
+        AP = dict(arrowstyle="->", color=C_ARROW, lw=0.8,
+                  mutation_scale=8, shrinkA=0, shrinkB=0)
+
+        def _lbl(x, y, text):
+            ax.text(x, y, text, fontsize=5.5, ha="center", va="bottom",
+                    color="#333333", zorder=9,
+                    bbox=dict(fc="white", ec="none", pad=0.5))
+
+        def _arrowhead(xy, xytext):
+            ax.annotate("", xy=xy, xytext=xytext,
+                        arrowprops={**AP, "connectionstyle": "arc3,rad=0.0"},
+                        zorder=7)
+
+        def _seg(*pts, z=3):
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            ax.plot(xs, ys, color=C_ARROW, lw=0.8,
+                    solid_capstyle="round", solid_joinstyle="round", zorder=z)
+
+        for edge in edges:
+            if edge.from_id not in node_bbox or edge.to_id not in node_bbox:
+                continue
+            if edge.from_id == edge.to_id:
+                continue
+
+            x1, y1, hw1, hh1 = node_bbox[edge.from_id]
+            x2, y2, hw2, hh2 = node_bbox[edge.to_id]
+            same_lane = (_node_row.get(edge.from_id) == _node_row.get(edge.to_id))
+            same_col  = abs(x2 - x1) <= COL_W * 0.35
+            ci_from   = col_idx.get(_node_col.get(edge.from_id), 0)
+            ci_to     = col_idx.get(_node_col.get(edge.to_id),   0)
+            ri_from   = row_idx.get(_node_row.get(edge.from_id), 0)
+            ri_to     = row_idx.get(_node_row.get(edge.to_id),   0)
+
+            if same_lane and not same_col:
+                # ── Same row, different columns ───────────────────────────────
+                forward = ci_to > ci_from
+                if forward:
+                    ex, ey   = x1 + hw1, y1          # exit right
+                    enx, eny = x2 - hw2, y2          # enter left
+                    bnd_x = LABEL_W + (ci_from + 1) * COL_W   # right boundary of source col
+                    if abs(ey - eny) < 0.02:
+                        # Same y — perfectly horizontal arrow
+                        _arrowhead((enx, eny), (ex, ey))
+                    else:
+                        # Stair-step: horiz to col-boundary → vert → horiz arrowhead
+                        # Keeps the path in the inter-column corridor, never crossing nodes
+                        _seg((ex, ey), (bnd_x, ey), (bnd_x, eny))
+                        _arrowhead((enx, eny), (bnd_x, eny))
+                    if edge.label:
+                        _lbl(bnd_x + (enx - bnd_x) * 0.5, eny + 0.06, edge.label)
+                else:
+                    # Backward (loop-back) — gentle arc above the lane
+                    ex, ey   = x1 - hw1, y1
+                    enx, eny = x2 + hw2, y2
+                    ax.annotate("", xy=(enx, eny), xytext=(ex, ey),
+                                arrowprops={**AP, "connectionstyle": "arc3,rad=-0.30"},
+                                zorder=7)
+                    if edge.label:
+                        _lbl((ex + enx) * 0.5, max(ey, eny) + 0.12, edge.label)
+
+            else:
+                # ── Cross-row (or same-cell vertical) ────────────────────────
+                going_down = y2 < y1   # y increases upward in matplotlib
+                if going_down:
+                    ex, ey   = x1, y1 - hh1   # exit bottom
+                    enx, eny = x2, y2 + hh2   # enter top
+                else:
+                    ex, ey   = x1, y1 + hh1   # exit top
+                    enx, eny = x2, y2 - hh2   # enter bottom
+
+                # For ALL cross-row edges (same-col or different-col) route via the
+                # column gutter so the vertical segment never passes through node boxes
+                # in intermediate rows.
+                right_gutter = LABEL_W + (ci_from + 1) * COL_W - 0.04
+                left_gutter  = LABEL_W + ci_from * COL_W + 0.04
+                if same_col:
+                    # Use right gutter normally; left gutter for the rightmost column
+                    # (right gutter would fall outside the figure boundary).
+                    if ci_from < n_cols - 1:
+                        gutter_x = right_gutter
+                        gex,  gey  = x1 + hw1, y1
+                        genx, geny = x2 + hw2, y2
+                    else:
+                        gutter_x = left_gutter
+                        gex,  gey  = x1 - hw1, y1
+                        genx, geny = x2 - hw2, y2
+                    _seg((gex, gey), (gutter_x, gey), (gutter_x, geny))
+                    _arrowhead((genx, geny), (gutter_x, geny))
+                    if edge.label:
+                        _lbl(gutter_x + (0.08 if ci_from < n_cols - 1 else -0.08),
+                             (gey + geny) * 0.5, edge.label)
+                else:
+                    # Cross-row + different column — 4-point path via gutter
+                    if going_down:
+                        channel_y = hy - ri_to * ROW_H - 0.10
+                    else:
+                        channel_y = hy - (ri_to + 1) * ROW_H + 0.10
+                    route_x = (gutter_x if ci_to >= ci_from
+                                else LABEL_W + ci_from * COL_W + 0.04)
+                    _seg((ex, ey), (route_x, ey), (route_x, channel_y), (enx, channel_y))
+                    _arrowhead((enx, eny), (enx, channel_y))
+                    if edge.label:
+                        _lbl((route_x + enx) * 0.5, channel_y + 0.06, edge.label)
+
+        # ── Save ──────────────────────────────────────────────────────────────
+        buf = _io.BytesIO()
+        fig.savefig(buf, format="png", dpi=150,
+                    bbox_inches="tight", facecolor="white", pad_inches=0.05)
+        plt.close(fig)
+        buf.seek(0)
+        data = buf.read()
+        return data if data[:4] == b"\x89PNG" else None
+
+    except Exception as exc:
+        print(f"[Renderer] Swimlane from spec failed: {exc}")
+        import traceback; traceback.print_exc()
+        return None
+
+
+def _render_swimlane_fallback(draft: ProcedureDraftOutput) -> bytes | None:
+    """
+    Fallback swimlane renderer — no LLM, derives layout directly from draft structure.
+    Used when SwimlaneAgent is unavailable or fails.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as mpatches
+        from matplotlib.patches import FancyBboxPatch
+        from collections import defaultdict
+        import io as _io
+
+        phases = draft.phases
+        roles  = [r.role_title for r in draft.roles_responsibilities]
+        if not phases or not roles:
+            return None
+
+        LABEL_W = 1.8; PHASE_W = 2.6
+        TITLE_H = 0.50; HDR_H = 0.50; ROW_H = 1.80
+
+        n_phases = len(phases); n_roles = len(roles)
+        fig_w = LABEL_W + n_phases * PHASE_W
+        fig_h = TITLE_H + HDR_H + n_roles * ROW_H
+
+        fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+        ax.set_xlim(0, fig_w); ax.set_ylim(0, fig_h); ax.axis("off")
+        fig.patch.set_facecolor("white")
+
+        def R(x, y, w, h, fc="#FFF", ec="#000", lw=1.0, z=1):
+            ax.add_patch(mpatches.Rectangle((x, y), w, h, fc=fc, ec=ec, lw=lw, zorder=z))
+
+        def T(x, y, s, sz=8, bold=False, z=4):
+            ax.text(x, y, s, ha="center", va="center", fontsize=sz, zorder=z,
+                    fontweight="bold" if bold else "normal")
+
+        def sh(s, n): return s[:n-1] + "…" if len(s) > n else s
+
+        ty = fig_h - TITLE_H
+        R(0, ty, fig_w, TITLE_H, fc="#1F497D", ec="#1F497D", lw=1.5); ax.text(fig_w/2, ty+TITLE_H/2, sh(draft.title_en, 70), ha="center", va="center", fontsize=10, fontweight="bold", color="#FFFFFF", zorder=4)
+        hy = ty - HDR_H; R(0, hy, LABEL_W, HDR_H, fc="#1F497D", ec="#1F497D")
+        for pi, ph in enumerate(phases):
+            px = LABEL_W + pi * PHASE_W; R(px, hy, PHASE_W, HDR_H, fc="#1F497D", ec="#1F497D"); ax.text(px+PHASE_W/2, hy+HDR_H/2, sh(ph.phase_name,22), ha="center", va="center", fontsize=8, fontstyle="italic", fontweight="bold", color="#FFFFFF", zorder=4)
+        for ai, role in enumerate(roles):
+            ry = hy - (ai+1)*ROW_H; R(0, ry, LABEL_W, ROW_H, fc="#DBE5F1", ec="#000000", lw=1.5); T(LABEL_W/2, ry+ROW_H/2, sh(role,20), sz=7, bold=True)
+            for pi in range(n_phases): R(LABEL_W+pi*PHASE_W, ry, PHASE_W, ROW_H, lw=0.5)
+        for pi in range(1, n_phases): ax.plot([LABEL_W+pi*PHASE_W]*2, [0, hy], ls="--", color="#AAAAAA", lw=0.8)
+
+        def ma(actor):
+            al = actor.lower()
+            for i, r in enumerate(roles):
+                if {w for w in al.split() if len(w)>3} & {w for w in r.lower().split() if len(w)>3}: return i
+            return 0
+
+        cs: dict = defaultdict(list)
+        for pi, ph in enumerate(phases):
+            for st in ph.steps: cs[(pi, ma(st.actor))].append(st)
+
+        spos: dict = {}
+        for (pi, ai), sts in cs.items():
+            n = len(sts); cx = LABEL_W+pi*PHASE_W; cy = hy-(ai+1)*ROW_H; bw=min(0.88,(PHASE_W-.3)/n); sp=PHASE_W/(n+1)
+            for si, st in enumerate(sts):
+                bx=cx+sp*(si+1); by=cy+ROW_H/2
+                ax.add_patch(FancyBboxPatch((bx-bw/2,by-.22),bw,.44,boxstyle="round,pad=0.03",fc="#fff",ec="#000",lw=0.9,zorder=4))
+                T(bx,by+.08,f"Step {st.step_no}",sz=6,bold=True,z=5); T(bx,by-.09,sh(st.action.split(".")[0][:26],26),sz=5,z=5)
+                spos[st.step_no]=(bx,by)
+        for ph in phases:
+            prev=None
+            for st in ph.steps:
+                pos=spos.get(st.step_no)
+                if pos and prev and pos!=prev: ax.annotate("",xy=pos,xytext=prev,arrowprops=dict(arrowstyle="->",color="#333",lw=0.8),zorder=5)
+                if pos: prev=pos
+
+        buf = _io.BytesIO()
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white", pad_inches=0.05)
+        plt.close(fig); buf.seek(0); data = buf.read()
+        return data if data[:4] == b"\x89PNG" else None
+    except Exception as exc:
+        print(f"[Renderer] Swimlane fallback failed: {exc}")
+        return None
+
+
+def _add_swimlane_block(doc: Document, draft: ProcedureDraftOutput, figure_label: str):
+    """
+    Embed the swimlane diagram.
+    1. SwimlaneAgent → LLM-designed spec → _render_swimlane_from_spec()
+    2. Fallback: direct layout from draft → _render_swimlane_fallback()
+    3. Last resort: mermaid text block
+    """
+    fig_p = doc.add_paragraph()
+    fig_p.add_run(figure_label).bold = True
+
+    png_bytes = None
+
+    # ── Attempt 1: Agent-designed spec ────────────────────────────────────────
+    try:
+        from .agents.swimlane_agent import SwimlaneAgent
+        spec = SwimlaneAgent().generate(draft)
+        if spec:
+            png_bytes = _render_swimlane_from_spec(spec)
+    except Exception as exc:
+        print(f"[Renderer] SwimlaneAgent attempt failed ({exc}); trying fallback.")
+
+    # ── Attempt 2: Direct layout from draft ───────────────────────────────────
+    if not png_bytes:
+        png_bytes = _render_swimlane_fallback(draft)
+
+    if png_bytes:
+        try:
+            doc.add_picture(io.BytesIO(png_bytes), width=Inches(6.5))
+            doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            return
+        except Exception as exc:
+            print(f"[Renderer] Failed to insert swimlane PNG ({exc}).")
+
+    # ── Attempt 3: Mermaid text block ─────────────────────────────────────────
+    _add_mermaid_block(doc, draft.swimlane_diagram, "")
+
+
+def render_procedure(
+    draft: ProcedureDraftOutput,
+    bundles: list[ControlBundle],
+    output_dir: str = OUTPUT_DIR,
+) -> tuple[str, str]:
+    """
+    Render a Golden Procedure Baseline document as two DOCX files:
+      <doc_id>.docx               — formatted procedure document
+      <doc_id>_traceability.docx  — control traceability annex
+    Returns (main_path, annex_path).
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    safe_id    = draft.doc_id.replace("/", "-")
+    main_path  = os.path.join(output_dir, f"{safe_id}.docx")
+    annex_path = os.path.join(output_dir, f"{safe_id}_traceability.docx")
+
+    chunk_map = {b.chunk_id: b for b in bundles}
+    ctrl_map  = {b.control_id: b for b in bundles}
+
+    # ── Main Procedure Document ───────────────────────────────────────────────
+    doc = Document()
+
+    # Cover block
+    cover = doc.add_paragraph()
+    cover.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r = cover.add_run(draft.title_en.upper())
+    r.bold = True
+    r.font.size = Pt(20)
+    r.font.color.rgb = RGBColor(0x1F, 0x49, 0x7D)
+
+    for line in [
+        f"Document ID: {draft.doc_id}",
+        f"Version: {draft.version}",
+        f"Effective Date: {draft.effective_date}",
+        f"Owner: {draft.owner}",
+        f"Classification: {draft.classification}",
+        f"Parent Policy: {draft.parent_policy_id}",
+        f"Parent Standard: {draft.parent_standard_id}",
+        f"Generated: {draft.generated_at[:10]}",
+    ]:
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.add_run(line).font.size = Pt(11)
+
+    doc.add_page_break()
+
+    # Table of Contents (9 sections)
+    _hdr(doc, "Table of Contents")
+    for i, heading in enumerate(PROCEDURE_TOC, start=1):
+        doc.add_paragraph(f"{i}.  {heading}", style="List Number")
+    doc.add_page_break()
+
+    # ── 1. Objective ──────────────────────────────────────────────────────────
+    _hdr(doc, "1.  Objective")
+    doc.add_paragraph(draft.objective_en)
+
+    # ── 2. Scope ──────────────────────────────────────────────────────────────
+    _hdr(doc, "2.  Scope")
+    doc.add_paragraph(draft.scope_en)
+
+    # ── 3. Roles and Responsibilities ─────────────────────────────────────────
+    _hdr(doc, "3.  Roles and Responsibilities")
+    tbl_roles = doc.add_table(rows=1, cols=2)
+    tbl_roles.style = "Table Grid"
+    _tbl_hdr_row(tbl_roles, ["Role", "Responsibilities"])
+    for role in draft.roles_responsibilities:
+        row = tbl_roles.add_row()
+        row.cells[0].text = role.role_title
+        row.cells[1].text = "\n".join(
+            f"• {resp}" for resp in role.responsibilities
+        )
+        for cell in row.cells:
+            _small(cell)
+
+    # ── 4. Prerequisites ─────────────────────────────────────────────────────
+    _hdr(doc, "4.  Prerequisites")
+    for i, prereq in enumerate(draft.prerequisites, start=1):
+        doc.add_paragraph(f"{i}. {prereq}", style="List Number")
+
+    # ── 5. Tools Required ────────────────────────────────────────────────────
+    _hdr(doc, "5.  Tools Required")
+    tbl_tools = doc.add_table(rows=1, cols=2)
+    tbl_tools.style = "Table Grid"
+    _tbl_hdr_row(tbl_tools, ["#", "Tool / Resource"])
+    for i, tool in enumerate(draft.tools_required, start=1):
+        row = tbl_tools.add_row()
+        row.cells[0].text = str(i)
+        row.cells[1].text = tool
+        for cell in row.cells:
+            _small(cell)
+
+    # ── 6. Step-by-Step Implementation ───────────────────────────────────────
+    _hdr(doc, "6.  Step-by-Step Implementation")
+
+    # Swimlane diagram (proper grid: roles × phases)
+    doc.add_paragraph()
+    _add_swimlane_block(doc, draft, "Figure 1: Process Swimlane Diagram")
+    # Swimlane explanation
+    _roles_str = ", ".join(r.role_title for r in draft.roles_responsibilities)
+    _phases_str = ", ".join(ph.phase_name for ph in draft.phases)
+    _n_steps = sum(len(ph.steps) for ph in draft.phases)
+    _add_diagram_explanation(doc,
+        f"Figure 1 illustrates the procedure workflow across {len(draft.phases)} phases "
+        f"({_phases_str}). Each horizontal lane represents a distinct actor: {_roles_str}. "
+        f"Arrows show the handover sequence between roles. Diamond shapes indicate "
+        f"decision/validation checkpoints where a pass or fail outcome determines the next "
+        f"action. The procedure comprises {_n_steps} discrete steps in total."
+    )
+    doc.add_paragraph()
+
+    # Flowchart diagram
+    _add_mermaid_block(
+        doc,
+        draft.flowchart_diagram,
+        "Figure 2: Process Flowchart",
+    )
+    # Flowchart explanation
+    _add_diagram_explanation(doc,
+        "Figure 2 presents the end-to-end process logic from initiation to completion. "
+        "Rounded rectangles mark the Start and End terminals. Rectangular nodes represent "
+        "action steps; diamond nodes represent decision points with Yes/No branches. "
+        "Where the outcome is negative, the flow loops back to a remediation step before "
+        "re-evaluation. This view complements the swimlane by emphasising conditional logic "
+        "and exception paths independent of actor assignment."
+    )
+    doc.add_paragraph()
+
+    # Phases and steps
+    for phase in draft.phases:
+        _hdr(doc, f"Phase: {phase.phase_name}", level=2)
+        # Phase introduction paragraph
+        if phase.phase_intro:
+            doc.add_paragraph(phase.phase_intro)
+        for local_no, step in enumerate(phase.steps, start=1):
+            # Step header — numbering restarts from 1 in every phase
+            step_p = doc.add_paragraph(style="List Bullet")
+            step_id_run = step_p.add_run(f"Step {local_no}  [{step.actor}]  ")
+            step_id_run.bold = True
+            step_id_run.font.color.rgb = RGBColor(0x1F, 0x49, 0x7D)
+            step_p.add_run(step.action)
+
+            # Expected output
+            out_p = doc.add_paragraph(style="List Bullet 2")
+            out_p.add_run("Expected Output: ").bold = True
+            out_p.add_run(step.expected_output).font.size = Pt(9)
+
+            # Code block
+            if step.code_block.strip():
+                _add_code_block(doc, step.code_block)
+
+            # Citations — right-aligned, small, no bullet
+            if step.citations:
+                resolved = []
+                for cid in step.citations:
+                    b = chunk_map.get(cid)
+                    if b:
+                        resolved.append(b.control_id)
+                if resolved:
+                    cite_p = doc.add_paragraph()
+                    cite_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                    r_cite = cite_p.add_run("  ·  ".join(resolved))
+                    r_cite.font.size = Pt(7.5)
+                    r_cite.font.color.rgb = RGBColor(0x70, 0x70, 0x70)
+                    r_cite.italic = True
+
+    # ── 7. Verification Procedures ───────────────────────────────────────────
+    _hdr(doc, "7.  Verification Procedures")
+    tbl_ver = doc.add_table(rows=1, cols=5)
+    tbl_ver.style = "Table Grid"
+    _tbl_hdr_row(tbl_ver, ["Check ID", "Description", "Method", "Expected Result", "Evidence Artifact"])
+    for chk in draft.verification_checks:
+        row = tbl_ver.add_row()
+        row.cells[0].text = chk.check_id
+        row.cells[1].text = chk.description
+        row.cells[2].text = chk.method
+        row.cells[3].text = chk.expected_result
+        row.cells[4].text = chk.evidence_artifact
+        for cell in row.cells:
+            _small(cell)
+
+    # ── 8. Logging and Evidence Collection ───────────────────────────────────
+    _hdr(doc, "8.  Logging and Evidence Collection")
+    doc.add_paragraph(
+        "The following artifacts shall be collected and retained as evidence of "
+        "procedure execution and control compliance:"
+    )
+    tbl_ev = doc.add_table(rows=1, cols=2)
+    tbl_ev.style = "Table Grid"
+    _tbl_hdr_row(tbl_ev, ["#", "Evidence Artifact"])
+    for i, ev in enumerate(draft.evidence_collection, start=1):
+        row = tbl_ev.add_row()
+        row.cells[0].text = str(i)
+        row.cells[1].text = ev
+        for cell in row.cells:
+            _small(cell)
+
+    # ── 9. Exception Handling ─────────────────────────────────────────────────
+    _hdr(doc, "9.  Exception Handling")
+    doc.add_paragraph(draft.exception_handling_en)
+
+    doc.add_page_break()
+    footer_p = doc.add_paragraph()
+    footer_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    footer_p.add_run(
+        f"Generated by AutoAlign Policy Factory (Golden Procedure Baseline) | "
+        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}"
+    ).font.size = Pt(8)
+
+    print(f"[Renderer] Writing procedure -> {main_path}")
+    doc.save(main_path)
+
+    # ── Traceability Annex ────────────────────────────────────────────────────
+    ann = Document()
+    _hdr(ann, "Control Traceability Annex")
+    ann.add_paragraph(
+        f"Document: {draft.doc_id}  |  {draft.title_en}  |  Version: {draft.version}"
+    ).runs[0].font.size = Pt(10)
+    ann.add_paragraph(
+        f"Parent Policy: {draft.parent_policy_id}  |  Parent Standard: {draft.parent_standard_id}"
+    ).runs[0].font.size = Pt(9)
+    ann.add_paragraph(
+        "This annex maps every procedure step to the cybersecurity controls that ground it. "
+        "Steps with citations are directly traceable to the NCA control library. "
+        "The Rerank Score column shows cross-encoder relevance."
+    ).runs[0].font.size = Pt(9)
+
+    # Step-level traceability table
+    hdrs = ["Step", "Phase", "Actor", "Action (excerpt)",
+            "Control IDs", "Framework", "NCA ID", "Rerank Score"]
+    tbl2 = ann.add_table(rows=1, cols=len(hdrs))
+    tbl2.style = "Table Grid"
+    _tbl_hdr_row(tbl2, hdrs)
+
+    for phase in draft.phases:
+        # Phase separator
+        sep = tbl2.add_row()
+        sep_cell = sep.cells[0]
+        sep_cell.merge(sep.cells[-1])
+        sep_cell.text = f"Phase: {phase.phase_name}"
+        _set_cell_bg(sep_cell, _LIGHT)
+        for para in sep_cell.paragraphs:
+            for run in para.runs:
+                run.bold = True
+                run.font.size = Pt(9)
+
+        for step in phase.steps:
+            if step.citations:
+                for cid in step.citations:
+                    b = chunk_map.get(cid)
+                    row = tbl2.add_row()
+                    cells = row.cells
+                    cells[0].text = step.step_no
+                    cells[1].text = step.phase
+                    cells[2].text = step.actor
+                    cells[3].text = step.action[:150] + ("..." if len(step.action) > 150 else "")
+                    cells[4].text = b.control_id if b else cid
+                    cells[5].text = b.framework if b else "-"
+                    cells[6].text = (b.nca_id or b.uae_ia_id or "-") if b else "-"
+                    score = b.rerank_score if b else None
+                    cells[7].text = f"{score:.4f}" if score is not None else "-"
+                    if score is not None and score > 5.0:
+                        _set_cell_bg(cells[7], _GREEN)
+                    for cell in cells:
+                        _small(cell)
+            else:
+                # Uncited step — single row with no control info
+                row = tbl2.add_row()
+                cells = row.cells
+                cells[0].text = step.step_no
+                cells[1].text = step.phase
+                cells[2].text = step.actor
+                cells[3].text = step.action[:150] + ("..." if len(step.action) > 150 else "")
+                cells[4].text = "-"
+                cells[5].text = "-"
+                cells[6].text = "-"
+                cells[7].text = "-"
+                for cell in cells:
+                    _small(cell)
+
+    # Cross-document traceability summary
+    _hdr(ann, "Cross-Document Control Coverage", level=2)
+    ann.add_paragraph(
+        "The table below shows which NCA controls are covered by this procedure, "
+        "linking procedure steps to the governance hierarchy."
+    ).runs[0].font.size = Pt(9)
+
+    hdrs2 = ["Control ID", "Source Framework", "Control Title",
+             "NCA ID", "Procedure Steps"]
+    tbl3 = ann.add_table(rows=1, cols=len(hdrs2))
+    tbl3.style = "Table Grid"
+    _tbl_hdr_row(tbl3, hdrs2)
+
+    # Build: control_id -> list of step_no that cite it
+    ctrl_to_steps: dict[str, list[str]] = {}
+    for phase in draft.phases:
+        for step in phase.steps:
+            for cid in step.citations:
+                b = chunk_map.get(cid)
+                ctrl_id = b.control_id if b else cid
+                ctrl_to_steps.setdefault(ctrl_id, []).append(step.step_no)
+
+    for ctrl_id, step_nos in sorted(ctrl_to_steps.items()):
+        b = ctrl_map.get(ctrl_id)
+        row = tbl3.add_row()
+        row.cells[0].text = ctrl_id
+        row.cells[1].text = b.framework if b else "-"
+        row.cells[2].text = b.title if b else "-"
+        row.cells[3].text = (b.nca_id or b.uae_ia_id or "-") if b else "-"
+        row.cells[4].text = ", ".join(step_nos)
+        for cell in row.cells:
+            _small(cell)
+
+    print(f"[Renderer] Writing procedure traceability annex -> {annex_path}")
+    ann.save(annex_path)
+
+    total_steps = sum(len(ph.steps) for ph in draft.phases)
+    cited_steps = sum(
+        1 for ph in draft.phases for st in ph.steps if st.citations
+    )
+    print(f"[Renderer] Procedure render done: {len(draft.phases)} phases, "
+          f"{total_steps} steps ({cited_steps} cited).")
     return main_path, annex_path

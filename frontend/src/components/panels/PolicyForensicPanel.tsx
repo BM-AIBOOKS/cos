@@ -253,7 +253,7 @@ function DocDetail({
       {/* Doc header */}
       <div className="px-3 py-2.5 border-b border-pwc-border shrink-0 space-y-2">
         <div className="flex items-start gap-2 flex-wrap">
-          <Badge variant={doc.document_type === "policy" ? "policy" : "standard"}>
+          <Badge variant={doc.document_type === "policy" ? "policy" : doc.document_type === "standard" ? "standard" : "neutral"}>
             {doc.document_type}
           </Badge>
           <Badge variant="orange">{doc.doc_id}</Badge>
@@ -457,7 +457,7 @@ export default function PolicyForensicPanel({
   const [fmapError, setFmapError] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
 
-  const [filterType, setFilterType] = useState<"all" | "policy" | "standard">("all");
+  const [filterType, setFilterType] = useState<"all" | "policy" | "standard" | "procedure">("all");
 
   // Load document list
   useEffect(() => {
@@ -518,9 +518,13 @@ export default function PolicyForensicPanel({
   }, [selectedId]);
 
   const selectedDoc = docs.find((d) => d.doc_id === selectedId) ?? null;
-  const policies  = docs.filter((d) => d.document_type === "policy");
-  const standards = docs.filter((d) => d.document_type === "standard");
-  const filtered  = filterType === "all" ? docs : filterType === "policy" ? policies : standards;
+  const policies   = docs.filter((d) => d.document_type === "policy");
+  const standards  = docs.filter((d) => d.document_type === "standard");
+  const procedures = docs.filter((d) => d.document_type === "procedure");
+  const filtered   = filterType === "all" ? docs
+    : filterType === "policy" ? policies
+    : filterType === "standard" ? standards
+    : procedures;
 
   return (
     <div className="flex w-full h-full overflow-hidden">
@@ -530,19 +534,24 @@ export default function PolicyForensicPanel({
         {/* Header */}
         <div className="px-3 py-2 border-b border-pwc-border shrink-0">
           <div className="text-[10px] font-bold text-pwc-text mb-1.5">Policy Library</div>
-          <div className="flex gap-1">
-            {(["all", "policy", "standard"] as const).map((t) => (
+          <div className="flex gap-1 flex-wrap">
+            {([
+              { key: "all",       label: `All (${docs.length})` },
+              { key: "policy",    label: `POL (${policies.length})` },
+              { key: "standard",  label: `STD (${standards.length})` },
+              { key: "procedure", label: `PRC (${procedures.length})` },
+            ] as { key: "all" | "policy" | "standard" | "procedure"; label: string }[]).map(({ key, label }) => (
               <button
-                key={t}
-                onClick={() => setFilterType(t)}
+                key={key}
+                onClick={() => setFilterType(key)}
                 className={clsx(
                   "px-1.5 py-0.5 text-[7px] font-bold border rounded uppercase transition-colors",
-                  filterType === t
+                  filterType === key
                     ? "bg-pwc-orange text-white border-pwc-orange"
                     : "text-pwc-text-dim border-pwc-border hover:border-pwc-border-bright"
                 )}
               >
-                {t === "all" ? `All (${docs.length})` : t === "policy" ? `POL (${policies.length})` : `STD (${standards.length})`}
+                {label}
               </button>
             ))}
           </div>
@@ -585,6 +594,10 @@ export default function PolicyForensicPanel({
               <div className="flex justify-between">
                 <span>Standards</span>
                 <span className="font-bold text-pwc-orange">{standards.length}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Procedures</span>
+                <span className="font-bold text-pwc-orange">{procedures.length}</span>
               </div>
               <div className="flex justify-between">
                 <span>With forensic map</span>

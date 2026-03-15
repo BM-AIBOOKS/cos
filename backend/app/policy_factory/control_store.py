@@ -47,7 +47,7 @@ class ControlStore:
     """
 
     def __init__(self):
-        self._client = OpenAI(api_key=OPENAI_API_KEY)
+        self._client = OpenAI()
         self.chunks: list[ControlChunk] = []
         self._vecs: np.ndarray | None = None
         self._load()

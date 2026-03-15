@@ -78,11 +78,11 @@ def review_standard(
         fail("EXCEPTIONS_CLAUSE_PRESENT",
              f"Scope must include the exact exceptions clause: '{EXCEPTIONS_CLAUSE}'")
 
-    # ── 6. Domains — minimum 3 ────────────────────────────────────────────────
+    # ── 6. Domains — minimum 5 ────────────────────────────────────────────────
     n_domains = len(draft.domains)
-    if n_domains < 3:
-        fail("DOMAINS_MIN_3",
-             f"Standards Requirements must include at least 3 domain blocks (found {n_domains}).")
+    if n_domains < 5:
+        fail("DOMAINS_MIN_5",
+             f"Standards Requirements must include at least 5 domain blocks (found {n_domains}).")
 
     # ── 7. Each domain — objective + risks + requirements (all 3 subparts) ───
     for d in draft.domains:
@@ -92,9 +92,9 @@ def review_standard(
         if not d.potential_risks_en.strip():
             fail("DOMAIN_MISSING_RISKS",
                  f"Domain {d.domain_number} '{d.title_en}' is missing potential_risks_en.")
-        if len(d.requirements) < 2:
-            fail("DOMAIN_MIN_2_REQS",
-                 f"Domain {d.domain_number} '{d.title_en}' must have at least 2 requirements "
+        if len(d.requirements) < 5:
+            fail("DOMAIN_MIN_5_REQS",
+                 f"Domain {d.domain_number} '{d.title_en}' must have at least 5 requirements "
                  f"(found {len(d.requirements)}).")
 
     # ── 8. Requirements numbering — N.M sequential within each domain ────────

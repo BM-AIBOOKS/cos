@@ -27,30 +27,35 @@ from .config import OUTPUT_DIR, MAX_DRAFT_RETRIES, RETRIEVAL_TOP_K_PER_QUERY, RE
 from .models import (
     EntityProfile, DocumentSpec, SectionBlueprint,
     DraftOutput, DraftSection, ValidationReport, RetrievalPacket, ControlChunk, ControlBundle,
-    PolicyDraftOutput, StandardDraftOutput,
+    PolicyDraftOutput, StandardDraftOutput, ProcedureDraftOutput,
 )
 from .control_store import ControlStore
 from .reranker import rerank, rerank_with_scores
 from .validation import validate
 from .review_policy    import review_policy
 from .review_standard  import review_standard
-from .agents.planner   import PlannerAgent
-from .agents.enricher import EnrichmentAgent
-from .agents.drafter  import DraftingAgent
-from .agents.reviewer import ReviewerAgent
-from .agents.editor   import EditorialAgent
-from .renderer import render, render_policy, render_standard
+from .review_procedure import review_procedure
+from .agents.planner     import PlannerAgent
+from .agents.enricher    import EnrichmentAgent
+from .agents.drafter     import DraftingAgent
+from .agents.reviewer    import ReviewerAgent
+from .agents.editor      import EditorialAgent
+from .agents.gap_analyst import GapAnalysisAgent
+from .agents.diagram_agent import DiagramAgent
+from .renderer import render, render_policy, render_standard, render_procedure
 
 
 class PolicyFactory:
     def __init__(self):
         print("[Pipeline] Initialising control store...")
-        self._store    = ControlStore()
-        self._planner  = PlannerAgent()
-        self._enricher = EnrichmentAgent()
-        self._drafter  = DraftingAgent()
-        self._reviewer = ReviewerAgent()
-        self._editor   = EditorialAgent()
+        self._store        = ControlStore()
+        self._planner      = PlannerAgent()
+        self._enricher     = EnrichmentAgent()
+        self._drafter      = DraftingAgent()
+        self._reviewer     = ReviewerAgent()
+        self._editor       = EditorialAgent()
+        self._gap_analyst  = GapAnalysisAgent()
+        self._diagram_agent = DiagramAgent()
 
     # ── Public entry point ────────────────────────────────────────────────────
 
@@ -81,6 +86,10 @@ class PolicyFactory:
         # ── Route: Golden Standard Baseline for STD-* documents ───────────────
         if spec.doc_type == "standard" and doc_id.startswith("STD-"):
             return self._run_golden_standard(profile, spec, doc_id, output_dir, prefix)
+
+        # ── Route: Golden Procedure Baseline for PRC-* documents ──────────────
+        if spec.doc_type == "procedure" and doc_id.startswith("PRC-"):
+            return self._run_golden_procedure(profile, spec, doc_id, output_dir, prefix)
 
         # ── Stage 1: Plan ─────────────────────────────────────────────────────
         plan = self._planner.plan(profile, spec)
@@ -502,6 +511,183 @@ class PolicyFactory:
         print(f"  SHALL traced: {qa_report.traced_count}/{qa_report.shall_count}")
         print(f"  Main DOCX:    {main_path}")
         print(f"  Traceability: {annex_path}")
+        print(f"{'='*60}\n")
+        return result
+
+
+    # ── Golden Procedure Baseline flow ────────────────────────────────────────
+
+    def _run_golden_procedure(
+        self,
+        profile: EntityProfile,
+        spec: DocumentSpec,
+        doc_id: str,
+        output_dir: str,
+        prefix: str,
+    ) -> dict:
+        """Full pipeline for PRC-* documents following the Golden Procedure Baseline.
+
+        Execution order:
+          1. Targeted retrieval   — NCA primary (25/query) + NIST supplementary (10/query)
+          2. Cross-encoder rerank — top-40
+          3. Enrich               — implementation notes + evidence examples
+          4. Gap Analysis         — detect missing operational context, fill from NIST
+          5. Draft → QA → retry  — procedure draft with augmented contexts
+             5a. On diagram FAIL  — DiagramAgent regenerates diagrams before full retry
+          6. Render               — DOCX + traceability annex
+        """
+        print(f"[Pipeline] Golden Procedure Baseline mode for {doc_id}\n")
+
+        # 1. Targeted retrieval — NCA primary + NIST supplementary
+        procedure_queries = [
+            f"{spec.topic} implementation procedure steps configuration",
+            f"{spec.topic} security controls NCA ECC mandatory requirements",
+            f"{spec.topic} technical controls verification testing validation",
+            f"{spec.topic} roles responsibilities prerequisites tools",
+            f"cybersecurity procedure evidence logging audit compliance",
+        ]
+        seen: set[str] = set()
+        all_chunks: list[ControlChunk] = []
+        for q in procedure_queries:
+            for c in self._store.retrieve_nca(q, top_k=25).chunks:
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    all_chunks.append(c)
+            for c in self._store.retrieve_nist(q, top_k=10).chunks:
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    all_chunks.append(c)
+
+        nca_n  = sum(1 for c in all_chunks if c.framework.startswith("NCA_"))
+        nist_n = sum(1 for c in all_chunks if c.framework == "NIST_80053")
+        print(f"[Pipeline] Procedure retrieval: {len(all_chunks)} unique chunks "
+              f"({nca_n} NCA + {nist_n} NIST).")
+
+        # 2. Cross-encoder rerank
+        rerank_query  = f"Cybersecurity procedure: {spec.topic}"
+        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=40)
+        chunk_scores  = {c.chunk_id: s for s, c in scored_chunks}
+        reranked      = [c for _, c in scored_chunks]
+
+        # 3. Enrich
+        packet  = RetrievalPacket(query_topic=spec.topic, chunks=reranked)
+        bundles = self._enricher.enrich(packet)
+        for b in bundles:
+            b.rerank_score = chunk_scores.get(b.chunk_id)
+        _save_json(f"{prefix}_1_bundles.json", [b.model_dump() for b in bundles])
+
+        # 4. Gap Analysis — enriches bundles with operational implementation guidance
+        augmented_contexts = self._gap_analyst.analyze(
+            bundles=bundles,
+            topic=spec.topic,
+            doc_type="procedure",
+        )
+        _save_json(f"{prefix}_2_gap_analysis.json",
+                   [a.model_dump() for a in augmented_contexts])
+
+        # 5. Draft → QA → retry loop
+        qa_findings: list[str] | None = None
+        draft: ProcedureDraftOutput | None = None
+        qa_report = None
+
+        for attempt in range(MAX_DRAFT_RETRIES + 1):
+            print(f"\n[Pipeline] Procedure draft attempt {attempt + 1}/{MAX_DRAFT_RETRIES + 1}")
+            draft = self._drafter.draft_procedure(
+                profile            = profile,
+                spec               = spec,
+                bundles            = bundles,
+                augmented_contexts = augmented_contexts,
+                doc_id             = doc_id,
+                qa_findings        = qa_findings,
+            )
+            _save_json(f"{prefix}_3_draft_attempt{attempt+1}.json", draft.model_dump())
+
+            qa_report = review_procedure(draft, bundles)
+            _save_json(f"{prefix}_3_qa_attempt{attempt+1}.json", qa_report.model_dump())
+
+            if qa_report.passed:
+                print(f"[Pipeline] Procedure QA PASS on attempt {attempt + 1}.")
+                break
+
+            # Check if only diagram gates failed — use DiagramAgent for targeted repair
+            fail_checks = {f.check for f in qa_report.findings if f.severity == "FAIL"}
+            diagram_only_fails = fail_checks.issubset({
+                "SWIMLANE_MISSING", "SWIMLANE_INVALID_SYNTAX", "SWIMLANE_NO_EDGES",
+                "FLOWCHART_MISSING", "FLOWCHART_INVALID_SYNTAX", "FLOWCHART_NO_EDGES",
+                "DIAGRAMS_IDENTICAL",
+            })
+            if diagram_only_fails and attempt < MAX_DRAFT_RETRIES:
+                print(f"[Pipeline] Only diagram gates failed — running DiagramAgent repair.")
+                try:
+                    swimlane, flowchart = self._diagram_agent.generate(
+                        title  = draft.title_en,
+                        phases = draft.phases,
+                        roles  = draft.roles_responsibilities,
+                        topic  = spec.topic,
+                    )
+                    # Patch diagrams into draft without full re-draft
+                    draft = ProcedureDraftOutput(
+                        **{**draft.model_dump(),
+                           "swimlane_diagram":  swimlane,
+                           "flowchart_diagram": flowchart}
+                    )
+                    qa_report = review_procedure(draft, bundles)
+                    _save_json(f"{prefix}_3_qa_diagram_repair.json", qa_report.model_dump())
+                    if qa_report.passed:
+                        print(f"[Pipeline] Procedure QA PASS after diagram repair.")
+                        break
+                except Exception as exc:
+                    print(f"[Pipeline] DiagramAgent repair failed: {exc}")
+
+            qa_findings = [
+                f"{f.severity}|{f.check}: {f.message}"
+                for f in qa_report.findings if f.severity == "FAIL"
+            ]
+            if attempt == MAX_DRAFT_RETRIES:
+                fails = sum(1 for f in qa_report.findings if f.severity == "FAIL")
+                print(f"[Pipeline] WARNING: Procedure QA still has {fails} FAIL(s) after "
+                      f"{MAX_DRAFT_RETRIES + 1} attempts. Proceeding.")
+
+        # 6. Render
+        main_path, annex_path = render_procedure(draft, bundles, output_dir)
+
+        total_steps  = sum(len(ph.steps) for ph in draft.phases)
+        cited_steps  = sum(
+            1 for ph in draft.phases for st in ph.steps if st.citations
+        )
+
+        result = {
+            "run_id":            prefix.split("_")[-1] if "_" in prefix else "unknown",
+            "doc_id":            draft.doc_id,
+            "document_type":     "procedure",
+            "title":             draft.title_en,
+            "version":           draft.version,
+            "parent_policy_id":  draft.parent_policy_id,
+            "parent_standard_id": draft.parent_standard_id,
+            "phases":            len(draft.phases),
+            "total_steps":       total_steps,
+            "cited_steps":       cited_steps,
+            "verification_checks": len(draft.verification_checks),
+            "evidence_artifacts": len(draft.evidence_collection),
+            "diagram_count":     qa_report.diagram_count if qa_report else 0,
+            "qa_passed":         qa_report.passed if qa_report else False,
+            "main_docx":         main_path,
+            "traceability_docx": annex_path,
+            "artifacts_prefix":  prefix,
+        }
+        _save_json(f"{prefix}_0_result.json", result)
+
+        print(f"\n{'='*60}")
+        print(f"[Pipeline] GOLDEN PROCEDURE COMPLETE")
+        print(f"  Doc ID:          {draft.doc_id}")
+        print(f"  Title:           {draft.title_en}")
+        print(f"  Phases:          {len(draft.phases)}")
+        print(f"  Steps:           {total_steps} ({cited_steps} cited)")
+        print(f"  Verifications:   {len(draft.verification_checks)}")
+        print(f"  Diagrams:        {result['diagram_count']}/2")
+        print(f"  Procedure QA:    {'PASS' if qa_report.passed else 'FAIL'}")
+        print(f"  Main DOCX:       {main_path}")
+        print(f"  Traceability:    {annex_path}")
         print(f"{'='*60}\n")
         return result
 

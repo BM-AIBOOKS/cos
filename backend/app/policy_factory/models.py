@@ -22,6 +22,7 @@ class EntityProfile(BaseModel):
 
 class DocumentSpec(BaseModel):
     doc_type: Literal["policy", "standard", "procedure"]
+    doc_id: Optional[str] = None       # e.g. "POL-01", "STD-02", "PRC-03" — drives golden routing
     topic: str                         # e.g. "Access Control", "Incident Response"
     scope: str
     target_audience: str
@@ -333,3 +334,99 @@ class StandardQAReport(BaseModel):
     findings: list[StandardQAFinding]
     shall_count: int
     traced_count: int
+
+
+# ── Golden Procedure Baseline models (PRC-* documents) ────────────────────────
+
+PROCEDURE_TOC = [
+    "Objective",
+    "Scope",
+    "Roles and Responsibilities",
+    "Prerequisites",
+    "Tools Required",
+    "Step-by-Step Implementation",
+    "Verification Procedures",
+    "Logging and Evidence Collection",
+    "Exception Handling",
+]
+
+
+class ProcedureRoleItem(BaseModel):
+    role_title: str               # e.g. "Security Administrator"
+    responsibilities: list[str]   # min 1 responsibility per role
+
+
+class ProcedureStep(BaseModel):
+    step_no: str             # "1", "1.1", "2" etc.
+    phase: str               # "Preparation" | "Implementation" | "Verification"
+    actor: str               # role performing this step
+    action: str              # imperative instruction; may include CLI/code context
+    expected_output: str     # observable result confirming step completion
+    code_block: str          # CLI command / config snippet; empty string if none
+    citations: list[str]     # chunk_ids from RetrievalPacket that ground this step
+
+
+class ProcedurePhase(BaseModel):
+    phase_name: str          # "Preparation" | "Implementation" | "Verification"
+    phase_intro: str = ""    # introductory paragraph describing this phase's purpose and context
+    steps: list[ProcedureStep]
+
+
+class ProcedureVerificationCheck(BaseModel):
+    check_id: str            # "V1", "V2", …
+    description: str
+    method: str              # "manual" | "automated" | "audit review"
+    expected_result: str
+    evidence_artifact: str   # artifact that proves this check passed
+
+
+class ProcedureDraftOutput(BaseModel):
+    doc_id: str              # e.g. "PRC-01"
+    document_type: str = "procedure"
+    title_en: str
+    version: str
+    effective_date: str
+    owner: str
+    classification: str
+    parent_policy_id: str    # e.g. "POL-01"
+    parent_standard_id: str  # e.g. "STD-01"
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    objective_en: str
+    scope_en: str
+    roles_responsibilities: list[ProcedureRoleItem]         # min 3
+    prerequisites: list[str]                                # min 3
+    tools_required: list[str]                               # min 1
+    phases: list[ProcedurePhase]                            # min 2 (Preparation + Implementation)
+    verification_checks: list[ProcedureVerificationCheck]  # min 3
+    evidence_collection: list[str]                          # min 2 artifacts
+    exception_handling_en: str
+    swimlane_diagram: str    # Mermaid flowchart LR (roles as subgraphs)
+    flowchart_diagram: str   # Mermaid flowchart TD (decision logic)
+
+
+class ProcedureQAFinding(BaseModel):
+    check: str
+    severity: Literal["FAIL", "WARN"]
+    message: str
+
+
+class ProcedureQAReport(BaseModel):
+    passed: bool
+    findings: list[ProcedureQAFinding]
+    step_count: int
+    cited_step_count: int
+    diagram_count: int
+
+
+# ── Augmented Control Context (Gap Analysis Agent output) ─────────────────────
+
+class AugmentedControlContext(BaseModel):
+    control_id: str
+    chunk_id: str
+    enriched_description: str
+    implementation_guidance: list[str]   # concrete actionable steps
+    validation_guidance: list[str]       # how to verify the control is implemented
+    gap_detected: bool
+    gap_type: str      # "implementation" | "configuration" | "validation" | "none"
+    nist_supplement: str   # NIST guidance used to fill the gap; empty if none

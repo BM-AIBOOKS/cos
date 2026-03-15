@@ -70,7 +70,7 @@ _PLAN_SCHEMA = {
 
 class PlannerAgent:
     def __init__(self):
-        self._client = OpenAI(api_key=OPENAI_API_KEY)
+        self._client = OpenAI()
 
     def plan(self, profile: EntityProfile, spec: DocumentSpec) -> DocumentPlan:
         print(f"[Planner] Generating document plan with {PLAN_MODEL}...")

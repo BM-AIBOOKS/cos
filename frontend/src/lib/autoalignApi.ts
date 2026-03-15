@@ -227,6 +227,128 @@ export function getTopics(): Promise<{
   return req_fn("/api/generate/topics");
 }
 
+// ── Document Library API ─────────────────────────────────────────────────────
+
+export interface LibraryDocStatus {
+  doc_id: string;
+  status: "generated" | "generating" | "failed" | "not_generated";
+  generated_at: string | null;
+  docx_path: string | null;
+  pdf_path: string | null;
+  qa_passed: boolean | null;
+  elapsed: number | null;
+  stale: boolean;
+  error?: string;
+}
+
+export interface LibraryDoc {
+  id: string;
+  type: "policy" | "standard" | "procedure";
+  name_en: string;
+  name_ar: string;
+  wave: number;
+  depends_on: string[];
+  gen_status: LibraryDocStatus;
+}
+
+export interface LibraryWave {
+  wave_key: string;
+  wave_label: string;
+  documents: LibraryDoc[];
+}
+
+export interface LibraryDocDetail extends LibraryDoc {
+  gen_status: LibraryDocStatus;
+  direct_dependencies: LibraryDoc[];
+  all_dependencies: LibraryDoc[];
+  direct_dependents: LibraryDoc[];
+  all_dependents: LibraryDoc[];
+  missing_deps: string[];
+  can_generate: boolean;
+}
+
+export interface LibraryJob {
+  job_id: string;
+  doc_id: string;
+  doc_name: string;
+  doc_type: string;
+  status: "queued" | "running" | "completed" | "failed" | "skipped";
+  queued_at: string;
+  started_at?: string;
+  completed_at?: string;
+  message?: string;
+  error?: string;
+  pdf_path?: string;
+  result?: Record<string, unknown>;
+}
+
+export interface LibraryProfileIn {
+  org_name?: string;
+  sector?: string;
+  hosting_model?: string;
+  soc_model?: string;
+  data_classification?: string[];
+  ot_presence?: boolean;
+  critical_systems?: string[];
+  jurisdiction?: string;
+}
+
+export function fetchDocLibrary(): Promise<{
+  waves: LibraryWave[];
+  total: number;
+  generated: number;
+}> {
+  return req_fn("/api/doc-library");
+}
+
+export function fetchDocDetail(docId: string): Promise<LibraryDocDetail> {
+  return req_fn(`/api/doc-library/${docId}`);
+}
+
+export function generateLibraryDoc(
+  docId: string,
+  profile?: LibraryProfileIn,
+  force = false
+): Promise<{ job_id: string; doc_id: string; status: string; message: string }> {
+  return req_fn(`/api/doc-library/${docId}/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile: profile ?? {}, force }),
+  });
+}
+
+export function generateDocChain(
+  docIds: string[],
+  profile?: LibraryProfileIn,
+  includeDependencies = true
+): Promise<{ jobs: { job_id: string; doc_id: string; doc_name: string }[]; total: number }> {
+  return req_fn("/api/doc-library/chain", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      doc_ids: docIds,
+      profile: profile ?? {},
+      include_dependencies: includeDependencies,
+    }),
+  });
+}
+
+export function fetchLibraryJob(jobId: string): Promise<LibraryJob> {
+  return req_fn(`/api/doc-library/jobs/${jobId}`);
+}
+
+export function fetchLibraryJobs(): Promise<{ jobs: LibraryJob[]; total: number }> {
+  return req_fn("/api/doc-library/jobs");
+}
+
+export function getDocPdfUrl(docId: string): string {
+  return `${AUTOALIGN_BASE}/api/doc-library/${docId}/pdf`;
+}
+
+export function getDocDownloadUrl(docId: string): string {
+  return `${AUTOALIGN_BASE}/api/doc-library/${docId}/download`;
+}
+
 /** Fetch all covered control IDs across all documents with forensic maps. */
 export async function fetchCoveredControlIds(): Promise<Set<string>> {
   try {

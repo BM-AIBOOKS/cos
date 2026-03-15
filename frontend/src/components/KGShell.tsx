@@ -17,8 +17,9 @@ const PolicyForensicPanel = dynamic(() => import("@/components/panels/PolicyFore
 const TemplateManagerPanel = dynamic(() => import("@/components/panels/TemplateManagerPanel"), { ssr: false });
 const GeneratePanel = dynamic(() => import("@/components/panels/GeneratePanel"), { ssr: false });
 const OrchestratePanel = dynamic(() => import("@/components/panels/OrchestratePanel"), { ssr: false });
+const DocumentLibraryPanel = dynamic(() => import("@/components/panels/DocumentLibraryPanel"), { ssr: false });
 
-type TabKey = "kg" | "uccf" | "risk" | "generate" | "orchestrate" | "policies" | "templates" | "upload";
+type TabKey = "kg" | "uccf" | "risk" | "documents" | "generate" | "orchestrate" | "templates" | "upload";
 
 interface TabDef {
   key: TabKey;
@@ -26,14 +27,14 @@ interface TabDef {
 }
 
 const TABS: TabDef[] = [
-  { key: "kg",        label: "Knowledge Graph" },
-  { key: "uccf",      label: "UCCF Overlap" },
-  { key: "risk",      label: "Risk Register" },
-  { key: "generate",     label: "Generate" },
-  { key: "orchestrate",  label: "Orchestrate" },
-  { key: "policies",     label: "Policy Library" },
-  { key: "templates", label: "Templates" },
-  { key: "upload",    label: "Upload Standard" },
+  { key: "kg",          label: "Knowledge Graph" },
+  { key: "uccf",        label: "UCCF Overlap" },
+  { key: "risk",        label: "Risk Register" },
+  { key: "documents",   label: "Documents" },
+  { key: "generate",    label: "Generate" },
+  { key: "orchestrate", label: "Orchestrate" },
+  { key: "templates",   label: "Templates" },
+  { key: "upload",      label: "Upload Standard" },
 ];
 
 // ── Upload Standard Panel ──────────────────────────────────────────────────
@@ -211,19 +212,34 @@ function UploadStandardPanel() {
 
 // ── Main Shell ─────────────────────────────────────────────────────────────
 
+type DocSubTab = "library" | "forensic";
+
 export default function KGShell() {
   const [activeTab, setActiveTab] = useState<TabKey>("kg");
+  const [docSubTab, setDocSubTab] = useState<DocSubTab>("library");
   const [pendingPdf, setPendingPdf] = useState<ForensicModalState | null>(null);
   const [coveredControlIds, setCoveredControlIds] = useState<Set<string>>(new Set());
 
-  // When a generation job completes, switch to the Policy Library tab
+  // When a generation job completes, switch to Documents > Forensic Analysis
   const handleViewGeneratedDoc = useCallback((_docId: string) => {
-    setActiveTab("policies");
+    setActiveTab("documents");
+    setDocSubTab("forensic");
   }, []);
 
   // Control click from KG / UCCF → highlight in forensic reader (no tab switch)
   const handleControlClick = useCallback((standardName: string, controlId: string) => {
     setPendingPdf({ standardName, controlId });
+  }, []);
+
+  // Open a generated document PDF in the forensic reader
+  const handleViewDocPdf = useCallback((docId: string) => {
+    const base = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8100";
+    setPendingPdf({
+      standardName: docId,
+      controlId: docId,
+      pdfUrl: `${base}/api/doc-library/${docId}/pdf`,
+      controlText: docId,
+    });
   }, []);
 
   return (
@@ -282,6 +298,42 @@ export default function KGShell() {
                   <ArrWorksheet />
                 </div>
               )}
+              {activeTab === "documents" && (
+                <div className="w-full h-full flex flex-col overflow-hidden">
+                  {/* Sub-tab bar */}
+                  <div className="flex items-center gap-0.5 px-3 py-1.5 bg-pwc-surface border-b border-pwc-border shrink-0">
+                    {([
+                      { key: "library",  label: "Library" },
+                      { key: "forensic", label: "Forensic Analysis" },
+                    ] as { key: DocSubTab; label: string }[]).map((st) => (
+                      <button
+                        key={st.key}
+                        onClick={() => setDocSubTab(st.key)}
+                        className={clsx(
+                          "px-3 py-0.5 text-[9px] font-semibold rounded border transition-all duration-150",
+                          docSubTab === st.key
+                            ? "bg-pwc-orange text-white border-pwc-orange"
+                            : "text-pwc-text-dim border-transparent hover:border-pwc-border hover:text-pwc-text"
+                        )}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                  {/* Sub-tab content */}
+                  <div className="flex-1 min-h-0 overflow-hidden">
+                    {docSubTab === "library" && (
+                      <DocumentLibraryPanel onViewPdf={handleViewDocPdf} />
+                    )}
+                    {docSubTab === "forensic" && (
+                      <PolicyForensicPanel
+                        onCoverageChange={setCoveredControlIds}
+                        onControlClick={handleControlClick}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
               {activeTab === "generate" && (
                 <div className="w-full h-full flex flex-col overflow-hidden">
                   <GeneratePanel onViewDoc={handleViewGeneratedDoc} />
@@ -290,14 +342,6 @@ export default function KGShell() {
               {activeTab === "orchestrate" && (
                 <div className="w-full h-full flex flex-col overflow-hidden">
                   <OrchestratePanel />
-                </div>
-              )}
-              {activeTab === "policies" && (
-                <div className="w-full h-full flex flex-col overflow-hidden">
-                  <PolicyForensicPanel
-                    onCoverageChange={setCoveredControlIds}
-                    onControlClick={handleControlClick}
-                  />
                 </div>
               )}
               {activeTab === "templates" && (

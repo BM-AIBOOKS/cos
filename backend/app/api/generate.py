@@ -53,63 +53,28 @@ class GenerateResponse(BaseModel):
     message: str
 
 
-# ── Predefined topic catalogue ────────────────────────────────────────────────
+# ── Topic catalogue — loaded from docGenConstruct.json ───────────────────────
 
-POLICY_TOPICS = [
-    ("POL-01", "Cybersecurity Governance"),
-    ("POL-06", "Incident and Threat Management"),
-    ("POL-07", "Security Logging and Monitoring"),
-    ("POL-08", "Cybersecurity Risk Management"),
-    ("POL-09", "Identity and Access Management"),
-    ("POL-12", "Cybersecurity Regulatory Compliance"),
-    ("POL-14", "Third-Party Cybersecurity"),
-    ("POL-16", "Cloud and Hosting Security"),
-    ("POL-17", "Data Protection and Information Security"),
-    ("POL-19", "Business Continuity Cybersecurity"),
-    ("POL-34", "Cybersecurity Audit and Review"),
-]
-
-STANDARD_TOPICS = [
-    ("STD-02", "Access Control"),
-    ("STD-03", "Vulnerability Management"),
-    ("STD-04", "Patch Management"),
-    ("STD-05", "Cryptography"),
-    ("STD-06", "Network Security"),
-    ("STD-07", "Secure Configuration"),
-    ("STD-08", "Incident Response"),
-    ("STD-09", "Data Classification"),
-    ("STD-10", "Asset Management"),
-    ("STD-11", "Business Continuity"),
-    ("STD-12", "Secure Development"),
-    ("STD-13", "Cloud Security"),
-    ("STD-14", "Email Security"),
-    ("STD-15", "Physical Security"),
-    ("STD-16", "Remote Access Security"),
-    ("STD-17", "Mobile Device Security"),
-    ("STD-18", "Third-Party Risk"),
-    ("STD-19", "Awareness and Training"),
-    ("STD-20", "Logging and Monitoring"),
-    ("STD-21", "Backup and Recovery"),
-    ("STD-22", "Penetration Testing"),
-    ("STD-23", "Social Media Security"),
-    ("STD-24", "Database Security"),
-    ("STD-25", "Server Security"),
-    ("STD-26", "Application Security"),
-    ("STD-27", "Malware Protection"),
-    ("STD-28", "OT/ICS Security"),
-    ("STD-29", "Identity Governance"),
-    ("STD-30", "Privileged Access Management"),
-    ("STD-31", "Security Architecture"),
-    ("STD-32", "Risk Assessment"),
-]
+def _load_topics_from_construct() -> dict:
+    """Read topic lists directly from docGenConstruct.json so they stay in sync."""
+    construct_path = Path(__file__).resolve().parent.parent.parent / "docGenConstruct.json"
+    policies, standards, procedures = [], [], []
+    try:
+        data = json.loads(construct_path.read_text(encoding="utf-8"))
+        for doc in data.get("documents", []):
+            entry = {"doc_id": doc["id"], "topic": doc.get("name_en", doc["id"])}
+            t = doc.get("type", "")
+            if t == "policy":      policies.append(entry)
+            elif t == "standard":  standards.append(entry)
+            elif t == "procedure": procedures.append(entry)
+    except Exception:
+        pass
+    return {"policies": policies, "standards": standards, "procedures": procedures}
 
 
 @router.get("/generate/topics")
 async def get_topics():
-    return {
-        "policies":  [{"doc_id": d, "topic": t} for d, t in POLICY_TOPICS],
-        "standards": [{"doc_id": d, "topic": t} for d, t in STANDARD_TOPICS],
-    }
+    return _load_topics_from_construct()
 
 
 # ── Background generation worker ─────────────────────────────────────────────
@@ -154,6 +119,22 @@ def _run_generation(job_id: str, req: GenerateRequest):
         _jobs[job_id]["status"] = "completed"
         _jobs[job_id]["result"] = result
         _jobs[job_id]["completed_at"] = datetime.now(timezone.utc).isoformat()
+
+        # Register in doc library registry + convert to PDF
+        if req.doc_id:
+            try:
+                from app.policy_factory.doc_registry import register_generated
+                from app.policy_factory.pdf_converter import convert_docx_to_pdf
+                docx_path = result.get("main_docx")
+                pdf_path = convert_docx_to_pdf(docx_path, OUTPUT_DIR) if docx_path else None
+                register_generated(
+                    req.doc_id,
+                    docx_path=docx_path,
+                    pdf_path=pdf_path,
+                    qa_passed=result.get("qa_passed"),
+                )
+            except Exception:
+                pass
 
     except Exception as exc:
         _jobs[job_id]["status"] = "failed"

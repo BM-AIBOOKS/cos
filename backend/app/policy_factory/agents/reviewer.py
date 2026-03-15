@@ -51,7 +51,7 @@ _REVIEW_SCHEMA = {
 
 class ReviewerAgent:
     def __init__(self):
-        self._client = OpenAI(api_key=OPENAI_API_KEY)
+        self._client = OpenAI()
 
     def review(
         self,

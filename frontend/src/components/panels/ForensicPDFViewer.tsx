@@ -56,6 +56,19 @@ function buildControls(): ControlEntry[] {
   }));
 }
 
+/** Build a synthetic ControlEntry for a generated document opened by URL. */
+function makeGeneratedDocEntry(state: ForensicModalState): ControlEntry {
+  return {
+    standardName: state.standardName,
+    domainName: "",
+    controlId: state.controlId,
+    text: state.controlText ?? state.controlId,
+    obligation: "shall",
+    page: 1,
+    filePath: state.pdfUrl!,
+  };
+}
+
 // ── Text-based bbox finder ─────────────────────────────────────────────────
 interface CssBbox {
   left: string;
@@ -239,6 +252,10 @@ function PdfCanvas({ pdfDoc, pageNumber, bbox, highlightRef }: PdfCanvasProps) {
 export interface ForensicModalState {
   standardName: string;
   controlId: string;
+  /** When set, load this URL directly instead of looking up FILE_MAP */
+  pdfUrl?: string;
+  /** Text to search/highlight (defaults to controlId if not set) */
+  controlText?: string;
 }
 
 interface ForensicPDFViewerProps {
@@ -320,14 +337,19 @@ export default function ForensicPDFViewer({ initialControl, onClearInitial }: Fo
     requestAnimationFrame(() => hl.scrollIntoView({ behavior: "smooth", block: "center" }));
   }, [bbox]);
 
-  // ── Open from KG click ────────────────────────────────────────────────────
+  // ── Open from KG click or generated doc ──────────────────────────────────
   useEffect(() => {
     if (!initialControl) return;
-    const found =
-      allControls.find(
-        (c) => c.controlId === initialControl.controlId && c.standardName === initialControl.standardName
-      ) ?? allControls.find((c) => c.controlId === initialControl.controlId);
-    if (found) setCtrl(found);
+    if (initialControl.pdfUrl) {
+      // Generated document mode: load PDF by URL
+      setCtrl(makeGeneratedDocEntry(initialControl));
+    } else {
+      const found =
+        allControls.find(
+          (c) => c.controlId === initialControl.controlId && c.standardName === initialControl.standardName
+        ) ?? allControls.find((c) => c.controlId === initialControl.controlId);
+      if (found) setCtrl(found);
+    }
     onClearInitial?.();
   }, [initialControl]); // eslint-disable-line react-hooks/exhaustive-deps
 

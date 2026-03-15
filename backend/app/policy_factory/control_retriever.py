@@ -116,7 +116,7 @@ class ControlRetriever:
         if client is None:
             from openai import OpenAI
             from app.policy_factory.config import OPENAI_API_KEY
-            client = OpenAI(api_key=OPENAI_API_KEY)
+            client = OpenAI()
         resp = client.embeddings.create(
             model="text-embedding-3-large", input=text
         )

@@ -278,10 +278,13 @@ function TemplateCard({
   onDelete: () => void;
 }) {
   return (
-    <button
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onClick}
+      onKeyDown={e => { if (e.key === "Enter" || e.key === " ") onClick(); }}
       className={clsx(
-        "w-full text-left px-3 py-2.5 border-b border-pwc-border/50 transition-colors",
+        "w-full text-left px-3 py-2.5 border-b border-pwc-border/50 transition-colors cursor-pointer",
         selected ? "bg-orange-50 border-l-2 border-l-pwc-orange" : "hover:bg-pwc-surface-raised border-l-2 border-l-transparent"
       )}
     >
@@ -307,7 +310,7 @@ function TemplateCard({
           />
         </div>
       )}
-    </button>
+    </div>
   );
 }
 

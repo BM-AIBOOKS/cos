@@ -137,7 +137,7 @@ function GenerateForm({
 }: {
   onJobStarted: (jobId: string) => void;
 }) {
-  const [docType, setDocType] = useState<"policy" | "standard">("policy");
+  const [docType, setDocType] = useState<"policy" | "standard" | "procedure">("policy");
   const [selectedTopic, setSelectedTopic] = useState<TopicEntry | null>(null);
   const [customTopic, setCustomTopic] = useState("");
   const [customDocId, setCustomDocId] = useState("");
@@ -145,8 +145,8 @@ function GenerateForm({
   const [sector, setSector] = useState("Financial Services");
   const [hostingModel, setHostingModel] = useState("hybrid");
   const [jurisdiction, setJurisdiction] = useState("UAE");
-  const [topics, setTopics] = useState<{ policies: TopicEntry[]; standards: TopicEntry[] }>({
-    policies: [], standards: [],
+  const [topics, setTopics] = useState<{ policies: TopicEntry[]; standards: TopicEntry[]; procedures: TopicEntry[] }>({
+    policies: [], standards: [], procedures: [],
   });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,7 +155,7 @@ function GenerateForm({
     getTopics().then(setTopics).catch(() => {});
   }, []);
 
-  const topicList = docType === "policy" ? topics.policies : topics.standards;
+  const topicList = docType === "policy" ? topics.policies : docType === "standard" ? topics.standards : topics.procedures;
   const effectiveTopic = selectedTopic?.topic || customTopic;
   const effectiveDocId = selectedTopic?.doc_id || customDocId || undefined;
 
@@ -200,7 +200,7 @@ function GenerateForm({
 
       {/* Doc type */}
       <div className="flex gap-2">
-        {(["policy", "standard"] as const).map((t) => (
+        {(["policy", "standard", "procedure"] as const).map((t) => (
           <button
             key={t}
             onClick={() => { setDocType(t); setSelectedTopic(null); }}
