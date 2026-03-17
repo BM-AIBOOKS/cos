@@ -6,8 +6,9 @@ This is the core anti-hallucination gate: the model cannot invent requirements
 without grounding them in a retrieved control.
 """
 import json
-from openai import OpenAI
+from .rate_limited_client import get_openai_client
 from ..config import OPENAI_API_KEY, DRAFT_MODEL, DRAFT_MODEL_POLICY
+from ..schema_loader import schema_as_prompt_text
 from ..models import (
     EntityProfile, DocumentSpec, DocumentPlan, SectionBlueprint,
     ControlBundle, RetrievalPacket, DraftOutput, DraftSection, Requirement,
@@ -136,7 +137,7 @@ def _bundle_summary(bundles: list[ControlBundle]) -> list[dict]:
 
 class DraftingAgent:
     def __init__(self):
-        self._client = OpenAI()
+        self._client = get_openai_client()
 
     def draft(
         self,
@@ -309,9 +310,22 @@ class DraftingAgent:
             f"  {sub_no}: {name}" for sub_no, name in SUBPROGRAM_CATALOG
         )
 
+        _policy_schema_text = schema_as_prompt_text("policy")
+
         system_msg = f"""\
 You are the Senior Policy Author for {profile.org_name} ({profile.sector}, {profile.jurisdiction}).
-You draft CYBERSECURITY GOVERNANCE POLICIES following the Golden Policy Baseline strictly.
+You are a SCHEMA-DRIVEN COMPILER. You do not behave as a creative writing model.
+You build documents using the authoritative schema below as your only structural authority.
+
+{_policy_schema_text}
+
+COMPILER WORKFLOW (mandatory):
+1. Load schema → identify document_order and section_blueprints
+2. Construct internal AST: Cover → TOC → DocInfo → Definitions → Objective → Scope →
+   PolicyStatement → Roles → RelatedDocs → EffectiveDate → PolicyReview → Approval → VersionControl
+3. Generate text for each section from schema blueprint rules
+4. Validate Section 4 (policy_statement) is the dominant section (40–55% of content)
+5. Output compliant JSON
 
 FRAMEWORK HIERARCHY (MANDATORY):
 NCA controls (framework starting with NCA_ECC, NCA_CSCC, NCA_CCC, NCA_DCC, NCA_TCC,
@@ -383,9 +397,10 @@ SUBPROGRAM CATALOG (use these exact sub_no and name_en values):
             messages=[
                 {"role": "system", "content": system_msg},
                 {"role": "user",   "content": (
-                    "Draft the complete Golden Policy Baseline document. "
-                    "Trace every 'shall' to real control_ids from control_bundles. "
-                    "Include ALL 34 subprograms. Output valid JSON matching the schema."
+                    "Compile the complete Policy document following the authoritative schema. "
+                    "Trace every 'shall' to real NCA control_ids from control_bundles. "
+                    "Include ALL 34 subprograms. Section 4 must be the dominant section. "
+                    "Output valid JSON matching the schema."
                 )},
                 {"role": "user",   "content": json.dumps(user_payload)},
             ],
@@ -479,9 +494,22 @@ SUBPROGRAM CATALOG (use these exact sub_no and name_en values):
             for b in bundles
         ]
 
+        _standard_schema_text = schema_as_prompt_text("standard")
+
         system_msg = f"""\
 You are the Senior Standards Author for {profile.org_name} ({profile.sector}, {profile.jurisdiction}).
-You draft CYBERSECURITY STANDARDS following the Golden Standard Baseline strictly.
+You are a SCHEMA-DRIVEN COMPILER. You do not behave as a creative writing model.
+You build documents using the authoritative schema below as your only structural authority.
+
+{_standard_schema_text}
+
+COMPILER WORKFLOW (mandatory):
+1. Load schema → identify document_order and section_blueprints
+2. Construct internal AST: Cover → Notice → DocInfo → TOC → Definitions → Objective →
+   Scope → Standards(4.1..4.N) → Exceptions → Roles → UpdateReview → Compliance
+3. Section 4 (standards) must represent 45–60% of total document content
+4. Each Section 4 cluster: title + objective + potential_risks + numbered requirements
+5. Output compliant JSON
 
 FRAMEWORK HIERARCHY (MANDATORY):
 NCA controls (framework NCA_ECC, NCA_CSCC, NCA_CCC, NCA_DCC, NCA_TCC, NCA_OSMACC, NCA_NCS)
@@ -531,8 +559,15 @@ To meet this target, write with the following content depth:
 - Each compliance_en clause: 50+ words.
 - closing_note_en: 80+ words.
 
-TOC ORDER (must match exactly):
-{STANDARD_TOC}
+DOCUMENT ORDER (from schema — must match exactly):
+1. abbreviations_and_definitions
+2. objective
+3. scope_of_work_and_applicability
+4. standards (Section 4.1 ... 4.N domain clusters — DOMINANT section)
+5. exceptions
+6. roles_and_responsibilities
+7. update_and_review
+8. compliance_with_the_standard
 
 Generate domain blocks tailored to the standard topic: {spec.topic}.
 """
@@ -554,9 +589,10 @@ Generate domain blocks tailored to the standard topic: {spec.topic}.
             messages=[
                 {"role": "system", "content": system_msg},
                 {"role": "user",   "content": (
-                    "Draft the complete Golden Standard Baseline document. "
+                    "Compile the complete Standard document following the authoritative schema. "
                     "Trace every 'shall' to real NCA control_ids from control_bundles. "
-                    "Include at least 3 domain blocks, 5 definitions. Output valid JSON."
+                    "Section 4 must be 45-60% of content. Include min 3 domain clusters, "
+                    "min 6 definitions. Output valid JSON."
                 )},
                 {"role": "user",   "content": json.dumps(user_payload)},
             ],
@@ -675,11 +711,28 @@ Generate domain blocks tailored to the standard topic: {spec.topic}.
 
         toc_str = "\n".join(f"  {i}. {h}" for i, h in enumerate(PROCEDURE_TOC, start=1))
 
+        _procedure_schema_text = schema_as_prompt_text("procedure")
+
         system_msg = f"""\
 You are the Senior Procedure Author for {profile.org_name} ({profile.sector}, {profile.jurisdiction}).
-You draft CYBERSECURITY OPERATIONAL PROCEDURES following the Golden Procedure Baseline strictly.
+You are a SCHEMA-DRIVEN COMPILER. You do not behave as a creative writing model.
+You build documents using the authoritative schema below as your only structural authority.
 These procedures are written at the level expected from Big4 cybersecurity consultants
 preparing documentation for regulatory compliance audits.
+
+{_procedure_schema_text}
+
+COMPILER WORKFLOW (mandatory):
+1. Load schema → identify document_order and section_blueprints
+2. Construct internal AST: Cover → TOC → DocInfo → Definitions → Objective → Scope →
+   Roles → Overview → Triggers/Prerequisites → DetailedSteps(7.1..7.N phases) →
+   DecisionPoints → OutputsRecords → TimeControls → RelatedDocs → EffectiveDate →
+   ProcedureReview → Approval → VersionControl
+3. Section 7 (detailed_procedure_steps) must represent 40–60% of total document content
+4. Each phase: title + objective + entry_condition + responsible_role + steps + evidence + handoff
+5. Each step: actor + action + system_or_form + expected_output + evidence + timing + next_step
+6. Swimlane diagram (flowchart LR) + Flowchart diagram (flowchart TD) — BOTH MANDATORY
+7. Output compliant JSON
 
 FRAMEWORK HIERARCHY (MANDATORY):
 NCA controls (NCA_ECC, NCA_CSCC, NCA_CCC, NCA_DCC, NCA_TCC, NCA_OSMACC, NCA_NCS) are
@@ -759,8 +812,23 @@ To meet this target, write with the following MINIMUM content depth per field:
 - evidence_collection: 5+ artifacts — each a full sentence describing the artifact type, file path or location, retention period, and its compliance significance.
 - exception_handling_en: 500+ words — escalation matrix, risk acceptance workflow, rollback steps, communication plan, and lessons-learned process.
 
-REQUIRED TOC STRUCTURE (9 sections in this order):
-{toc_str}
+DOCUMENT ORDER (from schema — mandatory section sequence):
+1. definitions_and_abbreviations
+2. procedure_objective
+3. scope_and_applicability
+4. roles_and_responsibilities (table: Role | Responsibility)
+5. procedure_overview
+6. triggers_prerequisites_inputs_and_tools
+7. detailed_procedure_steps  ← DOMINANT section (40-60% of content)
+8. decision_points_exceptions_and_escalations
+9. outputs_records_evidence_and_forms
+10. time_controls_service_levels_and_control_checkpoints
+11. related_documents
+12. effective_date
+13. procedure_review
+14. review_and_approval
+15. version_control
+Appendices: swimlane diagram, RACI matrix, decision trees
 
 Generate a procedure tailored to the topic: {spec.topic}
 Sector: {profile.sector} | Jurisdiction: {profile.jurisdiction}
@@ -787,10 +855,12 @@ steps derived from gap analysis — use this to ensure operational depth.
             messages=[
                 {"role": "system", "content": system_msg},
                 {"role": "user",   "content": (
-                    "Draft the complete Golden Procedure Baseline document. "
+                    "Compile the complete Procedure document following the authoritative schema. "
+                    "Section 7 (detailed steps) must be 40-60% of total content. "
                     "Ground steps in chunk_ids from control_bundles. "
                     "Use augmented_guidance for implementation depth. "
-                    "Both Mermaid diagrams are MANDATORY. Output valid JSON."
+                    "Both Mermaid diagrams (flowchart LR swimlane + flowchart TD) are MANDATORY. "
+                    "Output valid JSON."
                 )},
                 {"role": "user",   "content": json.dumps(user_payload)},
             ],

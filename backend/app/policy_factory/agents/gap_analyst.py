@@ -20,7 +20,7 @@ drafting agent has both the authoritative NCA control text AND pre-analyzed
 operational steps, reducing hallucination and improving procedure depth.
 """
 import json
-from openai import OpenAI
+from .rate_limited_client import get_openai_client
 
 from ..config import OPENAI_API_KEY, ENRICH_MODEL
 from ..models import ControlBundle, AugmentedControlContext
@@ -72,13 +72,14 @@ class GapAnalysisAgent:
     """
 
     def __init__(self):
-        self._client = OpenAI()
+        self._client = get_openai_client()
 
     def analyze(
         self,
         bundles: list[ControlBundle],
         topic: str,
         doc_type: str = "procedure",
+        existing_document: str | None = None,
     ) -> list[AugmentedControlContext]:
         """
         Run gap analysis on all control bundles.
@@ -104,7 +105,7 @@ class GapAnalysisAgent:
         batch_size = 20
         for i in range(0, len(nca_bundles), batch_size):
             batch = nca_bundles[i: i + batch_size]
-            contexts = self._analyze_batch(batch, nist_by_domain, topic, doc_type)
+            contexts = self._analyze_batch(batch, nist_by_domain, topic, doc_type, existing_document)
             all_contexts.extend(contexts)
             print(f"[GapAnalyst] Batch {i // batch_size + 1}: "
                   f"{len(contexts)} contexts produced.")
@@ -134,6 +135,7 @@ class GapAnalysisAgent:
         nist_by_domain: dict[str, list[ControlBundle]],
         topic: str,
         doc_type: str,
+        existing_document: str | None = None,
     ) -> list[AugmentedControlContext]:
         """Analyze a batch of NCA bundles and return augmented contexts."""
         # Collect relevant NIST supplements for domains present in this batch
@@ -167,9 +169,17 @@ class GapAnalysisAgent:
             for b in nist_supplements[:15]
         ]
 
+        existing_doc_note = ""
+        if existing_document:
+            existing_doc_note = (
+                "\nYou are performing a TRUE gap analysis comparing the existing document "
+                "against required controls. Identify what is present, what is missing, "
+                "and what is inadequate."
+            )
+
         system_msg = f"""\
 You are a cybersecurity GRC gap analysis specialist supporting the generation of
-operational {doc_type} documents for the topic: {topic}.
+operational {doc_type} documents for the topic: {topic}.{existing_doc_note}
 
 Your task: analyze each NCA control bundle and determine whether it provides
 sufficient implementation and validation detail for an operational procedure.
@@ -199,6 +209,8 @@ RULES:
             "nca_bundles":               bundle_data,
             "nist_supplements_available": nist_data,
         }
+        if existing_document:
+            user_payload["existing_document_excerpt"] = existing_document[:3000]
 
         resp = self._client.chat.completions.create(
             model=ENRICH_MODEL,

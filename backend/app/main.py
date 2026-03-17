@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Controls Intelligence Hub backend starting up")
+    # Pre-warm PolicyFactory singleton in background — loads embedding pickle
+    # files once so the first generate request doesn't pay the startup cost.
+    import threading
+    threading.Thread(
+        target=generate.prewarm_factory, daemon=True, name="factory-prewarm"
+    ).start()
     yield
     await close_redis()
     logger.info("Controls Intelligence Hub backend shut down")

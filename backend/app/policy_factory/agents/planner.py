@@ -5,7 +5,7 @@ structured section blueprint with retrieval queries per section.
 Uses structured outputs (strict JSON) so the pipeline can rely on the schema.
 """
 import json
-from openai import OpenAI
+from .rate_limited_client import get_openai_client
 from ..config import OPENAI_API_KEY, PLAN_MODEL
 from ..models import EntityProfile, DocumentSpec, DocumentPlan, SectionBlueprint
 
@@ -70,7 +70,7 @@ _PLAN_SCHEMA = {
 
 class PlannerAgent:
     def __init__(self):
-        self._client = OpenAI()
+        self._client = get_openai_client()
 
     def plan(self, profile: EntityProfile, spec: DocumentSpec) -> DocumentPlan:
         print(f"[Planner] Generating document plan with {PLAN_MODEL}...")

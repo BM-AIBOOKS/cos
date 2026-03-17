@@ -11,7 +11,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir \
     torch --extra-index-url https://download.pytorch.org/whl/cpu
 
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt || \
+    pip install --no-cache-dir $(grep -v docx2pdf requirements.txt | grep -v '^#' | grep -v '^$' | tr '\n' ' ')
+
+# Diagram rendering dependencies
+RUN pip install --no-cache-dir matplotlib requests
 
 # Pre-download NER + embedding models at build time
 RUN python -m spacy download en_core_web_sm
@@ -28,4 +32,4 @@ COPY forensic_maps/ ./forensic_maps/
 COPY org_templates/ ./org_templates/
 RUN mkdir -p converted_output
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8100", "--reload"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8100"]

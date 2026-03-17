@@ -99,5 +99,25 @@
     "qa_passed": false,
     "elapsed": null,
     "stale": false
+  },
+  "PRC-25": {
+    "doc_id": "PRC-25",
+    "status": "generated",
+    "generated_at": "2026-03-16T04:57:17.308286+00:00",
+    "docx_path": "C:\\Users\\offic\\Downloads\\auto-align\\backend\\policy_output\\PRC-25.docx",
+    "pdf_path": null,
+    "qa_passed": false,
+    "elapsed": null,
+    "stale": false
+  },
+  "PRC-30": {
+    "doc_id": "PRC-30",
+    "status": "generated",
+    "generated_at": "2026-03-15T07:05:34.899002+00:00",
+    "docx_path": "C:\\Users\\offic\\Downloads\\auto-align\\backend\\policy_output\\PRC-30.docx",
+    "pdf_path": null,
+    "qa_passed": false,
+    "elapsed": null,
+    "stale": false
   }
 }

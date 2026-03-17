@@ -370,8 +370,18 @@ export default function GeneratePanel({
           if (pollRef.current) clearInterval(pollRef.current);
           setActiveJobId(null);
         }
-      } catch {
-        // ignore poll errors
+      } catch (err: unknown) {
+        // 404 = job lost (backend restarted) — mark failed and stop polling
+        const status = (err as { status?: number })?.status;
+        if (status === 404 || (err instanceof Error && err.message.includes("404"))) {
+          setJobs((prev) => prev.map((j) =>
+            j.job_id === activeJobId
+              ? { ...j, status: "failed" as const, error: "Job lost — backend was restarted" }
+              : j
+          ));
+          if (pollRef.current) clearInterval(pollRef.current);
+          setActiveJobId(null);
+        }
       }
     };
 

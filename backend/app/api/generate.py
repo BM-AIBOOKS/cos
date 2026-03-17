@@ -24,6 +24,30 @@ router = APIRouter()
 
 _jobs: dict[str, dict] = {}
 
+# ── Singleton PolicyFactory — initialized once at startup ─────────────────────
+# Loading ControlStore embeddings takes 3–8 minutes; never recreate per-job.
+
+_factory = None
+_factory_lock = threading.Lock()
+
+
+def _get_factory():
+    """Return the singleton PolicyFactory, initializing it on first call."""
+    global _factory
+    if _factory is None:
+        with _factory_lock:
+            if _factory is None:
+                from app.policy_factory.pipeline import PolicyFactory
+                print("[Generate] Initialising PolicyFactory singleton...")
+                _factory = PolicyFactory()
+                print("[Generate] PolicyFactory ready.")
+    return _factory
+
+
+def prewarm_factory():
+    """Call at app startup to load embeddings before the first request arrives."""
+    _get_factory()
+
 # ── Request / Response models ─────────────────────────────────────────────────
 
 class EntityProfileIn(BaseModel):
@@ -85,7 +109,6 @@ def _run_generation(job_id: str, req: GenerateRequest):
         _jobs[job_id]["status"] = "running"
         _jobs[job_id]["started_at"] = datetime.now(timezone.utc).isoformat()
 
-        from app.policy_factory.pipeline import PolicyFactory
         from app.policy_factory.models import EntityProfile, DocumentSpec
         from app.policy_factory.config import OUTPUT_DIR
 
@@ -113,7 +136,7 @@ def _run_generation(job_id: str, req: GenerateRequest):
         if req.doc_id:
             object.__setattr__(spec, "doc_id", req.doc_id)
 
-        factory = PolicyFactory()
+        factory = _get_factory()
         result = factory.run(profile=profile, spec=spec, output_dir=OUTPUT_DIR)
 
         _jobs[job_id]["status"] = "completed"

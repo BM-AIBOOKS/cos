@@ -32,30 +32,56 @@ from .models import (
 from .control_store import ControlStore
 from .reranker import rerank, rerank_with_scores
 from .validation import validate
-from .review_policy    import review_policy
-from .review_standard  import review_standard
-from .review_procedure import review_procedure
-from .agents.planner     import PlannerAgent
-from .agents.enricher    import EnrichmentAgent
-from .agents.drafter     import DraftingAgent
-from .agents.reviewer    import ReviewerAgent
-from .agents.editor      import EditorialAgent
-from .agents.gap_analyst import GapAnalysisAgent
-from .agents.diagram_agent import DiagramAgent
+from .agents.qa_validator import QAValidator
+from .agents.planner          import PlannerAgent
+from .agents.enricher         import EnrichmentAgent
+from .agents.drafter          import DraftingAgent          # generic (non-golden) docs
+from .agents.policy_drafter   import PolicyDraftingAgent    # POL-* dedicated
+from .agents.standard_drafter import StandardDraftingAgent  # STD-* dedicated
+from .agents.procedure_drafter import ProcedureDraftingAgent # PRC-* dedicated (15 sections)
+from .agents.procedure_supervisor import ProcedureSupervisor   # sub-agentic PRC-* orchestrator
+from .agents.policy_supervisor    import PolicySupervisor       # sub-agentic POL-* orchestrator
+from .agents.standard_supervisor  import StandardSupervisor     # sub-agentic STD-* orchestrator
+from .agents.reviewer         import ReviewerAgent
+from .agents.editor           import EditorialAgent
+from .agents.gap_analyst      import GapAnalysisAgent
+from .agents.diagram_agent    import DiagramAgent
+from .agents.domain_profiles  import detect_procedure_domain, detect_policy_domain, detect_standard_domain
 from .renderer import render, render_policy, render_standard, render_procedure
 
 
 class PolicyFactory:
     def __init__(self):
         print("[Pipeline] Initialising control store...")
-        self._store        = ControlStore()
-        self._planner      = PlannerAgent()
-        self._enricher     = EnrichmentAgent()
-        self._drafter      = DraftingAgent()
-        self._reviewer     = ReviewerAgent()
-        self._editor       = EditorialAgent()
-        self._gap_analyst  = GapAnalysisAgent()
-        self._diagram_agent = DiagramAgent()
+        self._store             = ControlStore()
+        self._planner           = PlannerAgent()
+        self._enricher          = EnrichmentAgent()
+        self._drafter           = DraftingAgent()            # generic (non-golden) docs
+        self._policy_drafter    = PolicyDraftingAgent()      # POL-* dedicated
+        self._standard_drafter  = StandardDraftingAgent()    # STD-* dedicated
+        self._procedure_drafter = ProcedureDraftingAgent()   # PRC-* 15-section dedicated
+        self._reviewer          = ReviewerAgent()
+        self._editor            = EditorialAgent()
+        self._gap_analyst       = GapAnalysisAgent()
+        self._diagram_agent     = DiagramAgent()
+        self._qa_validator      = QAValidator()              # 7-gate schema validator
+        # Sub-agentic supervisors (section-level parallel drafting)
+        self._procedure_supervisor = ProcedureSupervisor(
+            store=self._store,
+            enricher=self._enricher,
+            rerank_fn=rerank_with_scores,
+            gap_analyst=self._gap_analyst,
+        )
+        self._policy_supervisor = PolicySupervisor(
+            store=self._store,
+            enricher=self._enricher,
+            rerank_fn=rerank_with_scores,
+        )
+        self._standard_supervisor = StandardSupervisor(
+            store=self._store,
+            enricher=self._enricher,
+            rerank_fn=rerank_with_scores,
+        )
 
     # ── Public entry point ────────────────────────────────────────────────────
 
@@ -289,14 +315,16 @@ class PolicyFactory:
         """Full pipeline for POL-* documents following the Golden Policy Baseline."""
         print(f"[Pipeline] Golden Policy Baseline mode for {doc_id}\n")
 
-        # 1. Targeted retrieval — NCA primary (25/query) + NIST supplementary (10/query)
+        # 1. Targeted retrieval — NCA primary (25/query) + NIST supplementary + domain-specific
+        domain = detect_policy_domain(spec.topic)
+        print(f"[Pipeline] Policy domain: {domain.name}")
         policy_queries = [
             f"cybersecurity governance policy program {spec.topic}",
             "information security policy objectives confidentiality integrity availability",
             "cybersecurity policy suite roles responsibilities compliance",
             "cybersecurity risk management regulatory compliance requirements",
             "cybersecurity awareness training incident management vulnerability",
-        ]
+        ] + domain.extra_retrieval_queries
         seen: set[str] = set()
         all_chunks: list[ControlChunk] = []
         for q in policy_queries:
@@ -315,15 +343,21 @@ class PolicyFactory:
 
         # 2. Cross-encoder rerank against the policy topic
         rerank_query  = f"Cybersecurity governance policy: {spec.topic}"
-        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=40)
+        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=RERANK_TOP_K)
         chunk_scores  = {c.chunk_id: s for s, c in scored_chunks}
-        reranked      = [c for _, c in scored_chunks]
 
-        # 3. Enrich
-        packet  = RetrievalPacket(query_topic=spec.topic, chunks=reranked)
-        bundles = self._enricher.enrich(packet)
-        for b in bundles:
-            b.rerank_score = chunk_scores.get(b.chunk_id)
+        # 3. Wrap as bundles — no enrichment LLM call (policy supervisor doesn't use
+        #    implementation_notes/evidence_examples; _bundle_summary strips them)
+        bundles = [
+            ControlBundle(
+                chunk_id=c.chunk_id, control_id=c.control_id, title=c.title,
+                statement=c.statement, domain=c.domain, framework=c.framework,
+                uae_ia_id=getattr(c, "uae_ia_id", None),
+                nca_id=getattr(c, "nca_id", None),
+                rerank_score=chunk_scores.get(c.chunk_id),
+            )
+            for _, c in scored_chunks
+        ]
         _save_json(f"{prefix}_1_bundles.json", [b.model_dump() for b in bundles])
 
         # 4. Draft → QA → re-draft loop
@@ -333,7 +367,7 @@ class PolicyFactory:
 
         for attempt in range(MAX_DRAFT_RETRIES + 1):
             print(f"\n[Pipeline] Policy draft attempt {attempt + 1}/{MAX_DRAFT_RETRIES + 1}")
-            draft = self._drafter.draft_policy(
+            draft = self._policy_supervisor.draft(
                 profile=profile,
                 spec=spec,
                 bundles=bundles,
@@ -342,7 +376,7 @@ class PolicyFactory:
             )
             _save_json(f"{prefix}_2_draft_attempt{attempt+1}.json", draft.model_dump())
 
-            qa_report = review_policy(draft, bundles)
+            qa_report = self._qa_validator.validate_policy(draft)
             _save_json(f"{prefix}_2_qa_attempt{attempt+1}.json", qa_report.model_dump())
 
             if qa_report.passed:
@@ -404,14 +438,16 @@ class PolicyFactory:
         """Full pipeline for STD-* documents following the Golden Standard Baseline."""
         print(f"[Pipeline] Golden Standard Baseline mode for {doc_id}\n")
 
-        # 1. Targeted retrieval — NCA primary (25/query) + NIST supplementary (10/query)
+        # 1. Targeted retrieval — NCA primary (25/query) + NIST supplementary + domain-specific
+        domain = detect_standard_domain(spec.topic)
+        print(f"[Pipeline] Standard domain: {domain.name}")
         standard_queries = [
             f"{spec.topic} cybersecurity standard requirements controls",
             f"{spec.topic} security risks confidentiality integrity availability",
             f"{spec.topic} NCA ECC controls regulatory compliance",
             f"{spec.topic} implementation requirements shall mandatory",
             f"cybersecurity standard roles responsibilities compliance disciplinary",
-        ]
+        ] + domain.extra_retrieval_queries
         seen: set[str] = set()
         all_chunks: list[ControlChunk] = []
         for q in standard_queries:
@@ -430,15 +466,21 @@ class PolicyFactory:
 
         # 2. Cross-encoder rerank
         rerank_query  = f"Cybersecurity standard: {spec.topic}"
-        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=40)
+        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=RERANK_TOP_K)
         chunk_scores  = {c.chunk_id: s for s, c in scored_chunks}
-        reranked      = [c for _, c in scored_chunks]
 
-        # 3. Enrich
-        packet  = RetrievalPacket(query_topic=spec.topic, chunks=reranked)
-        bundles = self._enricher.enrich(packet)
-        for b in bundles:
-            b.rerank_score = chunk_scores.get(b.chunk_id)
+        # 3. Wrap as bundles — no enrichment LLM call (standard supervisor doesn't use
+        #    implementation_notes/evidence_examples; _bundle_summary strips them)
+        bundles = [
+            ControlBundle(
+                chunk_id=c.chunk_id, control_id=c.control_id, title=c.title,
+                statement=c.statement, domain=c.domain, framework=c.framework,
+                uae_ia_id=getattr(c, "uae_ia_id", None),
+                nca_id=getattr(c, "nca_id", None),
+                rerank_score=chunk_scores.get(c.chunk_id),
+            )
+            for _, c in scored_chunks
+        ]
         _save_json(f"{prefix}_1_bundles.json", [b.model_dump() for b in bundles])
 
         # 4. Draft → QA → re-draft loop
@@ -448,7 +490,7 @@ class PolicyFactory:
 
         for attempt in range(MAX_DRAFT_RETRIES + 1):
             print(f"\n[Pipeline] Standard draft attempt {attempt + 1}/{MAX_DRAFT_RETRIES + 1}")
-            draft = self._drafter.draft_standard(
+            draft = self._standard_supervisor.draft(
                 profile=profile,
                 spec=spec,
                 bundles=bundles,
@@ -457,7 +499,7 @@ class PolicyFactory:
             )
             _save_json(f"{prefix}_2_draft_attempt{attempt+1}.json", draft.model_dump())
 
-            qa_report = review_standard(draft, bundles)
+            qa_report = self._qa_validator.validate_standard(draft)
             _save_json(f"{prefix}_2_qa_attempt{attempt+1}.json", qa_report.model_dump())
 
             if qa_report.passed:
@@ -538,14 +580,16 @@ class PolicyFactory:
         """
         print(f"[Pipeline] Golden Procedure Baseline mode for {doc_id}\n")
 
-        # 1. Targeted retrieval — NCA primary + NIST supplementary
+        # 1. Targeted retrieval — NCA primary + NIST supplementary + domain-specific
+        domain = detect_procedure_domain(spec.topic)
+        print(f"[Pipeline] Procedure domain: {domain.name}")
         procedure_queries = [
             f"{spec.topic} implementation procedure steps configuration",
             f"{spec.topic} security controls NCA ECC mandatory requirements",
             f"{spec.topic} technical controls verification testing validation",
             f"{spec.topic} roles responsibilities prerequisites tools",
             f"cybersecurity procedure evidence logging audit compliance",
-        ]
+        ] + domain.extra_retrieval_queries
         seen: set[str] = set()
         all_chunks: list[ControlChunk] = []
         for q in procedure_queries:
@@ -565,44 +609,66 @@ class PolicyFactory:
 
         # 2. Cross-encoder rerank
         rerank_query  = f"Cybersecurity procedure: {spec.topic}"
-        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=40)
+        scored_chunks = rerank_with_scores(rerank_query, all_chunks, top_k=RERANK_TOP_K)
         chunk_scores  = {c.chunk_id: s for s, c in scored_chunks}
-        reranked      = [c for _, c in scored_chunks]
 
-        # 3. Enrich
-        packet  = RetrievalPacket(query_topic=spec.topic, chunks=reranked)
-        bundles = self._enricher.enrich(packet)
-        for b in bundles:
-            b.rerank_score = chunk_scores.get(b.chunk_id)
+        # 3. Wrap as bundles — no enrichment LLM call (procedure supervisor doesn't use
+        #    implementation_notes/evidence_examples; _bundle_summary strips them)
+        bundles = [
+            ControlBundle(
+                chunk_id=c.chunk_id, control_id=c.control_id, title=c.title,
+                statement=c.statement, domain=c.domain, framework=c.framework,
+                uae_ia_id=getattr(c, "uae_ia_id", None),
+                nca_id=getattr(c, "nca_id", None),
+                rerank_score=chunk_scores.get(c.chunk_id),
+            )
+            for _, c in scored_chunks
+        ]
         _save_json(f"{prefix}_1_bundles.json", [b.model_dump() for b in bundles])
 
-        # 4. Gap Analysis — enriches bundles with operational implementation guidance
-        augmented_contexts = self._gap_analyst.analyze(
-            bundles=bundles,
-            topic=spec.topic,
-            doc_type="procedure",
-        )
-        _save_json(f"{prefix}_2_gap_analysis.json",
-                   [a.model_dump() for a in augmented_contexts])
+        # 4. Gap Analysis — only when an existing artifact is provided for comparison
+        if spec.existing_document:
+            print(f"[Pipeline] Gap Analysis: existing artifact provided — running gap analysis.")
+            augmented_contexts = self._gap_analyst.analyze(
+                bundles=bundles,
+                topic=spec.topic,
+                doc_type="procedure",
+                existing_document=spec.existing_document,
+            )
+            _save_json(f"{prefix}_2_gap_analysis.json",
+                       [a.model_dump() for a in augmented_contexts])
+        else:
+            augmented_contexts = []
+            print(f"[Pipeline] Gap Analysis skipped — no existing artifact provided.")
 
-        # 5. Draft → QA → retry loop
+        # 5. Research once, then Draft → QA → retry loop
+        # Research is run ONCE outside the loop so parallel retrieval isn't
+        # repeated on every QA-failure retry (each retry = 8-10 LLM enrich calls).
+        print("[Pipeline] Running parallel research (once)...")
+        procedure_research = self._procedure_supervisor.run_research(
+            profile=profile,
+            spec=spec,
+            bundles=bundles,
+        )
+
         qa_findings: list[str] | None = None
         draft: ProcedureDraftOutput | None = None
         qa_report = None
 
         for attempt in range(MAX_DRAFT_RETRIES + 1):
             print(f"\n[Pipeline] Procedure draft attempt {attempt + 1}/{MAX_DRAFT_RETRIES + 1}")
-            draft = self._drafter.draft_procedure(
+            draft = self._procedure_supervisor.draft(
                 profile            = profile,
                 spec               = spec,
                 bundles            = bundles,
                 augmented_contexts = augmented_contexts,
                 doc_id             = doc_id,
                 qa_findings        = qa_findings,
+                research           = procedure_research,
             )
             _save_json(f"{prefix}_3_draft_attempt{attempt+1}.json", draft.model_dump())
 
-            qa_report = review_procedure(draft, bundles)
+            qa_report = self._qa_validator.validate_procedure(draft)
             _save_json(f"{prefix}_3_qa_attempt{attempt+1}.json", qa_report.model_dump())
 
             if qa_report.passed:
@@ -631,7 +697,7 @@ class PolicyFactory:
                            "swimlane_diagram":  swimlane,
                            "flowchart_diagram": flowchart}
                     )
-                    qa_report = review_procedure(draft, bundles)
+                    qa_report = self._qa_validator.validate_procedure(draft)
                     _save_json(f"{prefix}_3_qa_diagram_repair.json", qa_report.model_dump())
                     if qa_report.passed:
                         print(f"[Pipeline] Procedure QA PASS after diagram repair.")

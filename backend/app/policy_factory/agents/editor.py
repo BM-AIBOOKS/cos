@@ -4,7 +4,7 @@ MUST preserve: requirement IDs, citations arrays, mapped_control_ids,
 and all SHALL/MUST/REQUIRED/WILL language. It may only improve prose style.
 """
 import json
-from openai import OpenAI
+from .rate_limited_client import get_openai_client
 from ..config import OPENAI_API_KEY, DRAFT_MODEL
 from ..models import DraftOutput, DraftSection, Requirement
 
@@ -63,7 +63,7 @@ _EDIT_SCHEMA = {
 
 class EditorialAgent:
     def __init__(self):
-        self._client = OpenAI()
+        self._client = get_openai_client()
 
     def edit(self, draft: DraftOutput) -> DraftOutput:
         print("[Editor] Refining document prose...")

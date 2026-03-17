@@ -23,3 +23,7 @@ lxml>=4.9.0
 
 # DOCX → PDF conversion (requires Microsoft Word on Windows)
 docx2pdf>=0.1.8
+
+# Diagram rendering (swimlane + flowchart via mermaid.ink)
+matplotlib>=3.8.0
+requests>=2.31.0

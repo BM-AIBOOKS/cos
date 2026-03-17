@@ -24,7 +24,7 @@ async function req_fn<T>(path: string, options?: RequestInit): Promise<T> {
 
 export interface AutoAlignDoc {
   doc_id: string;
-  document_type: "policy" | "standard";
+  document_type: "policy" | "standard" | "procedure";
   title: string;
   version: string;
   qa_passed: boolean;
@@ -223,6 +223,7 @@ export function listGenerateJobs(): Promise<{ jobs: GenerateJob[]; total: number
 export function getTopics(): Promise<{
   policies: { doc_id: string; topic: string }[];
   standards: { doc_id: string; topic: string }[];
+  procedures: { doc_id: string; topic: string }[];
 }> {
   return req_fn("/api/generate/topics");
 }

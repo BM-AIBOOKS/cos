@@ -4,7 +4,7 @@ to each retrieved control chunk. MUST NOT create new obligations; may only
 add guidance on how to satisfy the existing control statement.
 """
 import json
-from openai import OpenAI
+from .rate_limited_client import get_openai_client
 from ..config import OPENAI_API_KEY, ENRICH_MODEL
 from ..models import ControlChunk, ControlBundle, RetrievalPacket
 
@@ -43,7 +43,7 @@ _ENRICH_SCHEMA = {
 
 class EnrichmentAgent:
     def __init__(self):
-        self._client = OpenAI()
+        self._client = get_openai_client()
 
     def enrich(self, packet: RetrievalPacket) -> list[ControlBundle]:
         # Process in batches of 10 to stay within token limits

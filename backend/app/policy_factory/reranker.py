@@ -13,9 +13,10 @@ from __future__ import annotations
 import os
 from .config import RERANK_MODEL, RERANK_TOP_K, HF_TOKEN
 
-# Set token before sentence-transformers makes any HF hub calls
-os.environ.setdefault("HF_TOKEN", HF_TOKEN)
-os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", HF_TOKEN)
+# Set token before sentence-transformers makes any HF hub calls (only if provided)
+if HF_TOKEN:
+    os.environ.setdefault("HF_TOKEN", HF_TOKEN)
+    os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", HF_TOKEN)
 from .models import ControlChunk
 
 _encoder = None   # lazy-loaded

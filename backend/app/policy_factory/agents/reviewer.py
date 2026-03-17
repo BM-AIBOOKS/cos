@@ -4,7 +4,7 @@ it produces structured findings against the draft.
 Runs AFTER the deterministic validation gates have passed.
 """
 import json
-from openai import OpenAI
+from .rate_limited_client import get_openai_client
 from ..config import OPENAI_API_KEY, PLAN_MODEL
 from ..models import DraftOutput, ControlBundle, ValidationReport, ValidationFinding
 
@@ -51,7 +51,7 @@ _REVIEW_SCHEMA = {
 
 class ReviewerAgent:
     def __init__(self):
-        self._client = OpenAI()
+        self._client = get_openai_client()
 
     def review(
         self,

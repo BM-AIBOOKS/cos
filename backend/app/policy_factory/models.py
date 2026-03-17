@@ -29,6 +29,7 @@ class DocumentSpec(BaseModel):
     required_sections: list[str] = []
     exclusions: list[str] = []
     version: str = "1.0"
+    existing_document: Optional[str] = None   # raw text of existing artifact for gap analysis
 
 
 # ── Control Store ─────────────────────────────────────────────────────────────
@@ -69,8 +70,8 @@ class ControlBundle(BaseModel):
     framework: str = "NIST_80053"      # actual framework of this chunk
     uae_ia_id: Optional[str] = None
     nca_id: Optional[str] = None       # NCA control label for this bundle
-    implementation_notes: list[str]    # agent-generated, max 3 bullets
-    evidence_examples: list[str]       # what artifacts satisfy this control
+    implementation_notes: list[str] = Field(default_factory=list)   # agent-generated, max 3 bullets
+    evidence_examples: list[str] = Field(default_factory=list)     # what artifacts satisfy this control
     rerank_score: Optional[float] = None   # cross-encoder score (higher = more relevant)
 
 
@@ -338,17 +339,61 @@ class StandardQAReport(BaseModel):
 
 # ── Golden Procedure Baseline models (PRC-* documents) ────────────────────────
 
+# 15-section TOC per procedure.json schema (authoritative)
 PROCEDURE_TOC = [
-    "Objective",
-    "Scope",
+    "Definitions and Abbreviations",
+    "Procedure Objective",
+    "Scope and Applicability",
     "Roles and Responsibilities",
-    "Prerequisites",
-    "Tools Required",
-    "Step-by-Step Implementation",
-    "Verification Procedures",
-    "Logging and Evidence Collection",
-    "Exception Handling",
+    "Procedure Overview",
+    "Triggers, Prerequisites, Inputs and Tools",
+    "Detailed Procedure Steps",
+    "Decision Points, Exceptions and Escalations",
+    "Outputs, Records, Evidence and Forms",
+    "Time Controls, Service Levels and Control Checkpoints",
+    "Related Documents",
+    "Effective Date",
+    "Procedure Review",
+    "Review and Approval",
+    "Version Control",
 ]
+
+
+# ── New procedure section models (15-section structure) ───────────────────────
+
+class ProcedureDefinition(BaseModel):
+    term: str
+    definition: str
+
+
+class ProcedureTrigger(BaseModel):
+    trigger: str
+    description: str
+
+
+class ProcedureInputForm(BaseModel):
+    form_name: str
+    purpose: str
+    reference: str
+
+
+class ProcedureOutputRecord(BaseModel):
+    output: str
+    recipient_or_destination: str
+
+
+class ProcedureEvidenceRecord(BaseModel):
+    record_or_evidence: str
+    owner: str
+    retention: str
+    storage_location: str
+
+
+class ProcedureTimeControl(BaseModel):
+    activity_or_step: str
+    service_level: str
+    responsible_role: str
+    escalation_if_breached: str
 
 
 class ProcedureRoleItem(BaseModel):
@@ -392,15 +437,53 @@ class ProcedureDraftOutput(BaseModel):
     parent_standard_id: str  # e.g. "STD-01"
     generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
+    # ── Section 1: Definitions and Abbreviations ──────────────────────────────
+    definitions: list[ProcedureDefinition] = []             # min 5 operational terms
+
+    # ── Section 2: Procedure Objective ────────────────────────────────────────
     objective_en: str
+
+    # ── Section 3: Scope and Applicability ────────────────────────────────────
     scope_en: str
+
+    # ── Section 4: Roles and Responsibilities ─────────────────────────────────
     roles_responsibilities: list[ProcedureRoleItem]         # min 3
+
+    # ── Section 5: Procedure Overview ─────────────────────────────────────────
+    procedure_overview: str = ""                            # high-level narrative
+
+    # ── Section 6: Triggers, Prerequisites, Inputs and Tools ──────────────────
+    triggers: list[ProcedureTrigger] = []                   # events that initiate procedure
     prerequisites: list[str]                                # min 3
-    tools_required: list[str]                               # min 1
-    phases: list[ProcedurePhase]                            # min 2 (Preparation + Implementation)
+    tools_required: list[str]                               # min 1 with vendor/version
+    input_forms: list[ProcedureInputForm] = []              # forms/templates used
+
+    # ── Section 7: Detailed Procedure Steps ───────────────────────────────────
+    phases: list[ProcedurePhase]                            # min 4 phases, 15+ steps total
+
+    # ── Section 8: Decision Points, Exceptions and Escalations ────────────────
+    decision_points_and_escalations: str = ""               # branching logic + escalation matrix
+    exception_handling_en: str                              # exception process (kept for compat)
+
+    # ── Section 9: Outputs, Records, Evidence and Forms ───────────────────────
+    outputs_records: list[ProcedureOutputRecord] = []       # outputs produced
+    evidence_records: list[ProcedureEvidenceRecord] = []    # evidence for audit
     verification_checks: list[ProcedureVerificationCheck]  # min 3
-    evidence_collection: list[str]                          # min 2 artifacts
-    exception_handling_en: str
+    evidence_collection: list[str]                          # min 2 artifacts (legacy compat)
+
+    # ── Section 10: Time Controls, Service Levels and Control Checkpoints ─────
+    time_controls: list[ProcedureTimeControl] = []          # SLAs per step/phase
+
+    # ── Section 11: Related Documents ─────────────────────────────────────────
+    related_documents: list[str] = []                       # parent policy, standard, forms
+
+    # ── Section 13: Procedure Review ──────────────────────────────────────────
+    procedure_review: str = ""                              # cadence + triggers
+
+    # ── Section 14: Review and Approval ───────────────────────────────────────
+    review_and_approval: str = ""                           # approval chain
+
+    # ── Diagrams (Appendix) ───────────────────────────────────────────────────
     swimlane_diagram: str    # Mermaid flowchart LR (roles as subgraphs)
     flowchart_diagram: str   # Mermaid flowchart TD (decision logic)
 
