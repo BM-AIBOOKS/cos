@@ -32,3 +32,9 @@ docx2pdf>=0.1.8
 
 # ── Optional: diagram rendering via Graphviz binary ───────────────────────
 graphviz>=0.20.0
+
+# ── Visio diagram generation (.vsdx files) ────────────────────────────────
+# PNG export requires LibreOffice (fallback: matplotlib):
+#   macOS:  brew install --cask libreoffice
+#   Ubuntu: apt-get install libreoffice
+vsdx>=0.6.0
