@@ -1,3 +1,9 @@
 import type { NextConfig } from "next";
-const nextConfig: NextConfig = {};
+
+const nextConfig: NextConfig = {
+  experimental: {
+    instrumentationHook: true,
+  },
+};
+
 export default nextConfig;
