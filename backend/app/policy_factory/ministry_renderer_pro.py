@@ -11,8 +11,10 @@ Uses python-docx + raw OOXML for:
   - Alternating-row tables
 """
 from __future__ import annotations
+import io
 import os
 from copy import deepcopy
+from dataclasses import dataclass, field
 from docx import Document
 from docx.shared import Pt, RGBColor, Inches, Cm, Twips
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -26,6 +28,140 @@ from .ministry_models import (
     DefinitionEntry, ApprovalStage, VersionRow,
     StandardDomainCluster, ProcedurePhase, ProcedureRoleItem,
 )
+
+
+# ── Thin adapter: MinistryProcedureDraft → ProcedureParser-compatible ──────────
+# ProcedureParser only accesses .title_en, .phases[].phase_name,
+# .phases[].steps[].step_no / .actor / .action, and .roles_responsibilities[].role_title.
+
+@dataclass
+class _AdapterStep:
+    step_no: str
+    actor:   str
+    action:  str
+
+@dataclass
+class _AdapterPhase:
+    phase_name: str
+    steps:      list[_AdapterStep] = field(default_factory=list)
+
+@dataclass
+class _AdapterRole:
+    role_title: str
+
+class _MinistryProcAdapter:
+    """
+    Wraps MinistryProcedureDraft to expose the interface expected by ProcedureParser
+    and DiagramGenerator.  Uses English phase/role labels where available,
+    falling back to Arabic so the diagram is always populated.
+    """
+    def __init__(self, draft: MinistryProcedureDraft) -> None:
+        self.title_en = (draft.meta.title_en or draft.meta.doc_id).strip()
+        self.roles_responsibilities = [
+            _AdapterRole(role_title=r.role_ar) for r in draft.roles
+        ]
+        self.phases = [
+            _AdapterPhase(
+                phase_name=ph.phase_title_ar,
+                steps=[
+                    _AdapterStep(
+                        step_no=s.step_id,
+                        actor=s.actor_ar,
+                        action=s.action_ar,
+                    )
+                    for s in ph.steps
+                ],
+            )
+            for ph in draft.phases
+        ]
+
+
+def _add_ministry_swimlane(
+    doc: Document,
+    draft: MinistryProcedureDraft,
+    output_dir: str,
+    safe_id: str,
+) -> None:
+    """
+    Insert swimlane + flowchart diagrams into a Ministry procedure DOCX.
+
+    Pipeline (Visio-first):
+        MinistryProcedureDraft
+            → _MinistryProcAdapter  (duck-type bridge)
+            → DiagramGenerator.generate_swimlane_vsdx()
+            → vsdx_to_png()         (LibreOffice)
+            → doc.add_picture()
+        Fallback: generate_swimlane() → matplotlib PNG
+    """
+    try:
+        from .agents.diagram_generator import DiagramGenerator
+        from .agents.renderer_visio import vsdx_to_png
+        adapted = _MinistryProcAdapter(draft)
+        gen     = DiagramGenerator()
+
+        # ── Swimlane ───────────────────────────────────────────────────────────
+        doc.add_paragraph("Figure: Process Swimlane Diagram").runs[0].bold = True
+        inserted = False
+
+        try:
+            vsdx_list = gen.generate_swimlane_vsdx(adapted)  # type: ignore[arg-type]
+            for i, vsdx_bytes in enumerate(vsdx_list):
+                vsdx_path = os.path.join(output_dir, f"{safe_id}_swimlane_{i + 1}.vsdx")
+                try:
+                    with open(vsdx_path, "wb") as _f:
+                        _f.write(vsdx_bytes)
+                    print(f"[MinistryRenderer] VSDX saved → {vsdx_path}")
+                except Exception as _exc:
+                    print(f"[MinistryRenderer] Could not save VSDX: {_exc}")
+
+                png = vsdx_to_png(vsdx_bytes)
+                if png:
+                    doc.add_picture(io.BytesIO(png), width=Inches(6.3))
+                    doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    if len(vsdx_list) > 1:
+                        doc.add_paragraph(
+                            f"  Part {i + 1} of {len(vsdx_list)}"
+                        ).italic = True
+                    inserted = True
+        except Exception as _exc:
+            print(f"[MinistryRenderer] Visio swimlane failed ({_exc}); trying matplotlib.")
+
+        if not inserted:
+            for i, png in enumerate(gen.generate_swimlane(adapted)):  # type: ignore[arg-type]
+                doc.add_picture(io.BytesIO(png), width=Inches(6.3))
+                doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+        # ── Flowchart ──────────────────────────────────────────────────────────
+        doc.add_paragraph()
+        doc.add_paragraph("Figure: Process Flowchart").runs[0].bold = True
+        fc_inserted = False
+
+        try:
+            vsdx_fc_list = gen.generate_flowchart_vsdx(adapted)  # type: ignore[arg-type]
+            for i, vsdx_fc in enumerate(vsdx_fc_list):
+                fc_path = os.path.join(output_dir, f"{safe_id}_flowchart_{i + 1}.vsdx")
+                try:
+                    with open(fc_path, "wb") as _f:
+                        _f.write(vsdx_fc)
+                    print(f"[MinistryRenderer] Flowchart VSDX saved → {fc_path}")
+                except Exception as _exc:
+                    print(f"[MinistryRenderer] Could not save flowchart VSDX: {_exc}")
+
+                png_fc = vsdx_to_png(vsdx_fc)
+                if png_fc:
+                    doc.add_picture(io.BytesIO(png_fc), width=Inches(6.0))
+                    doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    fc_inserted = True
+        except Exception as _exc:
+            print(f"[MinistryRenderer] Visio flowchart failed ({_exc}); trying matplotlib.")
+
+        if not fc_inserted:
+            for png_fc in gen.generate_flowchart_png(adapted):  # type: ignore[arg-type]
+                doc.add_picture(io.BytesIO(png_fc), width=Inches(6.0))
+                doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    except Exception as exc:
+        print(f"[MinistryRenderer] Diagram block failed entirely: {exc}")
 
 # ── Brand colours ──────────────────────────────────────────────────────────────
 C_GREEN       = "0F4D43"
@@ -1021,6 +1157,12 @@ def render_pro_procedure(draft: MinistryProcedureDraft, output_dir: str,
 
     # Section 7: Detailed Steps (dominant)
     _section_heading(doc, "7.  Detailed Procedure Steps", rtl=rtl)
+
+    # ── Swimlane + Flowchart diagrams (Visio-first, matplotlib fallback) ───────
+    safe_id_diag = draft.meta.doc_id.replace("/", "-").replace("\\", "-")
+    _add_ministry_swimlane(doc, draft, output_dir, safe_id_diag)
+    doc.add_paragraph()
+
     for phase in draft.phases:
         _section_heading(doc, f"{phase.phase_id}  {phase.phase_title_ar}", level=2, rtl=rtl)
         if phase.phase_objective_ar:

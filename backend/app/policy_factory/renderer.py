@@ -1326,26 +1326,75 @@ def _render_swimlane_fallback(draft: ProcedureDraftOutput) -> bytes | None:
         return None
 
 
-def _add_swimlane_block(doc: Document, draft: ProcedureDraftOutput, figure_label: str):
+def _add_swimlane_block(
+    doc: Document,
+    draft: ProcedureDraftOutput,
+    figure_label: str,
+    output_dir: str | None = None,
+    safe_id: str = "",
+) -> None:
     """
-    Embed swimlane diagram(s) using the deterministic DiagramGenerator pipeline.
+    Embed swimlane diagram(s) into the Word document.
 
-    Pipeline (v2 — no LLM):
+    Pipeline (Visio-first):
         ProcedureDraftOutput
-            → ProcedureParser  (DiagramSpec — deterministic)
-            → LayoutEngine     (pixel positions — deterministic)
-            → MatplotlibRenderer → PNG bytes
+            → DiagramGenerator.generate_swimlane_vsdx()   [primary]
+                → VisioSwimlaneRenderer  → .vsdx ZIP
+                → vsdx_to_png()          → PNG via LibreOffice
+                → doc.add_picture()      → inserted into DOCX
+                → .vsdx saved alongside DOCX (if output_dir provided)
+            → generate_swimlane()                          [fallback]
+                → matplotlib PNG (always available)
+            → PlantUML text block                          [last resort]
 
-    Falls back to PlantUML text block only if rendering fails entirely.
-    Auto-splits into multiple figures when procedure exceeds complexity limits.
+    Auto-splits into multiple figures when the procedure exceeds MAX_PHASES.
     """
     fig_p = doc.add_paragraph()
     fig_p.add_run(figure_label).bold = True
 
-    # ── Deterministic DiagramGenerator pipeline ────────────────────────────────
+    from .agents.diagram_generator import DiagramGenerator
+    gen = DiagramGenerator()
+
+    # ── Primary: Visio VSDX → LibreOffice PNG ────────────────────────────────
     try:
-        from .agents.diagram_generator import DiagramGenerator
-        png_list = DiagramGenerator().generate_swimlane(draft)
+        from .agents.renderer_visio import vsdx_to_png
+        vsdx_list = gen.generate_swimlane_vsdx(draft)
+        if vsdx_list:
+            png_inserted = 0
+            for i, vsdx_bytes in enumerate(vsdx_list):
+                # Optionally save .vsdx artefact next to the DOCX
+                if output_dir and safe_id:
+                    vsdx_path = os.path.join(output_dir, f"{safe_id}_swimlane_{i + 1}.vsdx")
+                    try:
+                        with open(vsdx_path, "wb") as _f:
+                            _f.write(vsdx_bytes)
+                        print(f"[Renderer] VSDX saved → {vsdx_path}")
+                    except Exception as exc:
+                        print(f"[Renderer] Could not save VSDX: {exc}")
+
+                png_bytes = vsdx_to_png(vsdx_bytes)
+                if png_bytes:
+                    try:
+                        doc.add_picture(io.BytesIO(png_bytes), width=Inches(6.5))
+                        doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        if len(vsdx_list) > 1:
+                            doc.add_paragraph(
+                                f"  Figure 1.{i + 1}: Part {i + 1} of {len(vsdx_list)}"
+                            ).italic = True
+                        png_inserted += 1
+                    except Exception as exc:
+                        print(f"[Renderer] Failed to insert Visio PNG part {i + 1}: {exc}")
+                else:
+                    print(f"[Renderer] vsdx_to_png returned None for part {i + 1}; will use matplotlib.")
+
+            if png_inserted == len(vsdx_list):
+                return
+    except Exception as exc:
+        print(f"[Renderer] Visio swimlane pipeline failed ({exc}); trying matplotlib.")
+
+    # ── Fallback: matplotlib PNG (always available) ───────────────────────────
+    try:
+        png_list = gen.generate_swimlane(draft)
         if png_list:
             for i, png_bytes in enumerate(png_list):
                 try:
@@ -1356,10 +1405,10 @@ def _add_swimlane_block(doc: Document, draft: ProcedureDraftOutput, figure_label
                             f"  Figure 1.{i + 1}: Part {i + 1} of {len(png_list)}"
                         ).italic = True
                 except Exception as exc:
-                    print(f"[Renderer] Failed to insert swimlane part {i + 1}: {exc}")
+                    print(f"[Renderer] Failed to insert matplotlib PNG part {i + 1}: {exc}")
             return
     except Exception as exc:
-        print(f"[Renderer] DiagramGenerator failed ({exc}); using PlantUML fallback.")
+        print(f"[Renderer] Matplotlib swimlane failed ({exc}); using PlantUML fallback.")
 
     # ── Last resort: PlantUML text block ──────────────────────────────────────
     _add_plantuml_block(doc, draft.swimlane_diagram, "")
@@ -1520,7 +1569,8 @@ def render_procedure(
 
     # Swimlane diagram (proper grid: roles × phases)
     doc.add_paragraph()
-    _add_swimlane_block(doc, draft, "Figure 1: Process Swimlane Diagram")
+    _add_swimlane_block(doc, draft, "Figure 1: Process Swimlane Diagram",
+                        output_dir=output_dir, safe_id=safe_id)
     _roles_str  = ", ".join(r.role_title for r in draft.roles_responsibilities)
     _phases_str = ", ".join(ph.phase_name for ph in draft.phases)
     _n_steps    = sum(len(ph.steps) for ph in draft.phases)
@@ -1533,10 +1583,37 @@ def render_procedure(
     )
     doc.add_paragraph()
 
-    # ── Figure 2: Process Flowchart (native matplotlib — no external server) ──
+    # ── Figure 2: Process Flowchart ───────────────────────────────────────────
+    # Primary: Visio VSDX → LibreOffice PNG; fallback: matplotlib PNG.
     try:
         from .agents.diagram_generator import DiagramGenerator
-        fc_png_list = DiagramGenerator().generate_flowchart_png(draft)
+        from .agents.renderer_visio import vsdx_to_png as _vsdx_to_png
+        _gen = DiagramGenerator()
+
+        fc_png_list: list[bytes] = []
+
+        # Primary: generate_flowchart_vsdx → vsdx_to_png
+        try:
+            vsdx_fc_list = _gen.generate_flowchart_vsdx(draft)
+            for i, vsdx_fc in enumerate(vsdx_fc_list):
+                if output_dir and safe_id:
+                    fc_vsdx_path = os.path.join(output_dir, f"{safe_id}_flowchart_{i + 1}.vsdx")
+                    try:
+                        with open(fc_vsdx_path, "wb") as _f:
+                            _f.write(vsdx_fc)
+                        print(f"[Renderer] Flowchart VSDX saved → {fc_vsdx_path}")
+                    except Exception as _exc:
+                        print(f"[Renderer] Could not save flowchart VSDX: {_exc}")
+                png_fc = _vsdx_to_png(vsdx_fc)
+                if png_fc:
+                    fc_png_list.append(png_fc)
+        except Exception as _exc:
+            print(f"[Renderer] Visio flowchart pipeline failed ({_exc}); trying matplotlib.")
+
+        # Fallback: matplotlib PNG
+        if not fc_png_list:
+            fc_png_list = _gen.generate_flowchart_png(draft)
+
         if fc_png_list:
             _hdr(doc, "Figure 2: Process Flowchart", level=2)
             for fc_png in fc_png_list:
@@ -1546,9 +1623,9 @@ def render_procedure(
                   "Figure 2 presents the end-to-end process logic from initiation to completion. "
                   "Each phase is separated by a banner; decision diamonds indicate branching logic.")
         else:
-            raise RuntimeError("generate_flowchart_png returned empty list")
+            print("[Renderer] Flowchart generation returned no images — skipping Figure 2.")
     except Exception as exc:
-        print(f"[Renderer] Flowchart PNG generation failed ({exc}) — skipping Figure 2.")
+        print(f"[Renderer] Flowchart block failed ({exc}) — skipping Figure 2.")
     doc.add_paragraph()
 
     # Phases and steps
